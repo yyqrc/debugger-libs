@@ -53,6 +53,20 @@ namespace Mono.Debugging.Soft
 {
 	public class SoftDebuggerSession : DebuggerSession
 	{
+		static readonly string DiagLogPath = System.IO.Path.Combine(
+			System.IO.Path.GetDirectoryName(System.Reflection.Assembly.GetEntryAssembly()?.Location ?? System.Reflection.Assembly.GetExecutingAssembly().Location),
+			"SoftDebugger-diag.txt");
+
+		static void DiagLog(string msg)
+		{
+			try {
+				var line = $"{DateTime.Now:HH:mm:ss.fff}: {msg}\n";
+				var buf = System.Text.Encoding.UTF8.GetBytes(line);
+				using (var fs = new System.IO.FileStream(DiagLogPath, System.IO.FileMode.Append, System.IO.FileAccess.Write, System.IO.FileShare.ReadWrite))
+					fs.Write(buf, 0, buf.Length);
+			} catch { }
+		}
+
 		readonly Dictionary<AppDomainMirror, HashSet<AssemblyMirror>> domainAssembliesToUnload = new Dictionary<AppDomainMirror, HashSet<AssemblyMirror>> ();
 		readonly Dictionary<Tuple<TypeMirror, string>, MethodMirror[]> overloadResolveCache = new Dictionary<Tuple<TypeMirror, string>, MethodMirror[]> ();
 		readonly Dictionary<string, List<TypeMirror>> source_to_type = new Dictionary<string, List<TypeMirror>> (PathComparer);
@@ -889,6 +903,11 @@ namespace Mono.Debugging.Soft
 
 		internal PortablePdbData GetPdbData (AssemblyMirror asm)
 		{
+			// GetPdbBlob() requires protocol version 2.47+; bail out early for older runtimes
+			// to avoid NotSupportedException on e.g. Unity 5.x Mono 2.1
+			if (!asm.VirtualMachine.Version.AtLeast (2, 47))
+				return null;
+
 			string pdbFileName;
 			if (!symbolPathMap.TryGetValue(asm.GetName().FullName, out pdbFileName) || Path.GetExtension(pdbFileName) != ".pdb")
 			{
@@ -1758,19 +1777,25 @@ namespace Mono.Debugging.Soft
 		void EventHandler ()
 		{
 			int? exit_code = null;
+			DiagLog("[DIAG] EventHandler: loop started");
 
 			while (true) {
 				try {
+					DiagLog("[DIAG] EventHandler: waiting for next event...");
 					EventSet e = vm.GetNextEventSet ();
 					var type = e[0].EventType;
+					DiagLog($"[DIAG] EventHandler: got event {type}, count={e.Events.Length}, suspendPolicy={e.SuspendPolicy}");
 					if (type == EventType.VMDeath || type == EventType.VMDisconnect) {
+						DiagLog($"[DIAG] EventHandler: {type}, exiting loop");
 						if (type == EventType.VMDeath && vm.Version.AtLeast (2, 27)) {
 							exit_code = ((VMDeathEvent) e[0]).ExitCode;
 						}
 						break;
 					}
 					HandleEventSet (e);
+					DiagLog($"[DIAG] EventHandler: HandleEventSet({type}) returned");
 				} catch (Exception ex) {
+					DiagLog($"[DIAG] EventHandler: exception: {ex.GetType().Name}: {ex.Message}\n{ex.StackTrace}");
 					if (HasExited)
 						break;
 
@@ -1816,6 +1841,7 @@ namespace Mono.Debugging.Soft
 		void HandleEventSet (EventSet es)
 		{
 			var type = es[0].EventType;
+			DiagLog($"[DIAG] HandleEventSet: type={type}, suspendPolicy={es.SuspendPolicy}, events={es.Events.Length}");
 
 #if DEBUG_EVENT_QUEUEING
 			if (type != TypeLoadEvent)
@@ -1828,10 +1854,30 @@ namespace Mono.Debugging.Soft
 			//
 			bool isBreakEvent = type == EventType.Step || type == EventType.Breakpoint || type == EventType.Exception || type == EventType.UserBreak;
 			if (isBreakEvent) {
+				DiagLog($"[DIAG] HandleEventSet: isBreakEvent=true, current_thread={current_thread?.Id}, event_thread={es[0].Thread?.Id}");
 				if (current_thread != null && es[0].Thread.Id != current_thread.Id) {
+					DiagLog("[DIAG] HandleEventSet: queuing break event (different thread)");
 					QueueBreakEventSet (es.Events);
 				} else {
-					HandleBreakEventSet (es.Events, false);
+					DiagLog("[DIAG] HandleEventSet: handling break event directly");
+					try {
+						HandleBreakEventSet (es.Events, false);
+					} catch (Exception ex) {
+						DiagLog($"[DIAG] HandleBreakEventSet FAILED: {ex.GetType().Name}: {ex.Message}\n{ex.StackTrace}");
+						// Break event handler crashed — the VM is still suspended (SuspendPolicy=All).
+						// We MUST resume, otherwise Unity main thread stays frozen forever.
+						try {
+							DiagLog("[DIAG] HandleBreakEventSet: safety vm.Resume() after exception");
+							current_thread = null;
+							vm.Resume ();
+							DiagLog("[DIAG] HandleBreakEventSet: safety vm.Resume() OK");
+						} catch (VMNotSuspendedException) {
+							DiagLog("[DIAG] HandleBreakEventSet: safety vm.Resume() — already resumed");
+						} catch (Exception resumeEx) {
+							DiagLog($"[DIAG] HandleBreakEventSet: safety vm.Resume() FAILED: {resumeEx.GetType().Name}: {resumeEx.Message}");
+						}
+						throw; // re-throw so EventHandler's catch can log it
+					}
 				}
 				return;
 			}
@@ -1864,11 +1910,20 @@ namespace Mono.Debugging.Soft
 			}
 
 			try {
-				if (!vm.Version.AtLeast (2, 55) || es.SuspendPolicy != SuspendPolicy.None)
+				var needResume = !vm.Version.AtLeast (2, 55) || es.SuspendPolicy != SuspendPolicy.None;
+				DiagLog($"[DIAG] HandleEventSet: post-handler, vmVersion={vm.Version.MajorVersion}.{vm.Version.MinorVersion}, needResume={needResume}");
+				if (needResume) {
+					DiagLog("[DIAG] HandleEventSet: calling vm.Resume()");
 					vm.Resume ();
-			} catch (VMNotSuspendedException) {
+					DiagLog("[DIAG] HandleEventSet: vm.Resume() returned OK");
+				}
+			} catch (VMNotSuspendedException ex) {
+				DiagLog($"[DIAG] HandleEventSet: VMNotSuspendedException after {type}");
 				if (type != EventType.VMStart && vm.Version.AtLeast (2, 2))
 					throw;
+			} catch (Exception ex) {
+				DiagLog($"[DIAG] HandleEventSet: Resume exception: {ex.GetType().Name}: {ex.Message}");
+				throw;
 			}
 		}
 		
@@ -2479,6 +2534,19 @@ namespace Mono.Debugging.Soft
 						try {
 							 HandleBreakEventSet (es.ToArray (), true);
 						} catch (Exception ex) {
+							DiagLog($"[DIAG] DequeueEvents: HandleBreakEventSet FAILED: {ex.GetType().Name}: {ex.Message}");
+							// Break event handler crashed — safety resume to prevent Unity freeze
+							try {
+								DiagLog("[DIAG] DequeueEvents: safety vm.Resume() after exception");
+								current_thread = null;
+								vm.Resume ();
+								DiagLog("[DIAG] DequeueEvents: safety vm.Resume() OK");
+							} catch (VMNotSuspendedException) {
+								DiagLog("[DIAG] DequeueEvents: safety vm.Resume() — already resumed");
+							} catch (Exception resumeEx) {
+								DiagLog($"[DIAG] DequeueEvents: safety vm.Resume() FAILED: {resumeEx.GetType().Name}: {resumeEx.Message}");
+							}
+
 							if (!HandleException (ex) && outputOptions.ExceptionMessage)
 								OnDebuggerOutput (true, ex.ToString ());
 
@@ -3373,6 +3441,8 @@ namespace Mono.Debugging.Soft
 			IsMac = !IsWindows && IsRunningOnMac ();
 			PathComparer = IgnoreFilenameCase ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 			ThreadMirror.NativeTransitions = true;
+			try { System.IO.File.WriteAllText(DiagLogPath, $"{DateTime.Now:HH:mm:ss.fff}: SoftDebugger diag log started\n"); }
+			catch { }
 		}
 		
 		//From Managed.Windows.Forms/XplatUI
