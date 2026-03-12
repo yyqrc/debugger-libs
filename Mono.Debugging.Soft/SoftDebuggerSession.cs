@@ -1757,13 +1757,17 @@ namespace Mono.Debugging.Soft
 				default: reason = ex.ErrorCode.ToString (); break;
 				}
 
+				DiagLog ($"[DIAG] Step FAILED: {reason} (ErrorCode={ex.ErrorCode}, depth={depth}, size={size}, thread={current_thread?.Id})");
 				if (outputOptions.ExceptionMessage)
 					OnDebuggerOutput (true, string.Format ("Step request failed: {0}.", reason));
 				DebuggerLoggingService.LogError ("Step request failed", ex);
+				NotifyStepFailed (reason);
 			} catch (Exception ex) {
+				DiagLog ($"[DIAG] Step FAILED (exception): {ex.GetType().Name}: {ex.Message}, thread={current_thread?.Id}");
 				if (outputOptions.ExceptionMessage)
 					OnDebuggerOutput(true, string.Format ("Step request failed: {0}", ex.Message));
 				DebuggerLoggingService.LogError ("Step request failed", ex);
+				NotifyStepFailed (ex.Message);
 			}
 		}
 
@@ -1772,6 +1776,32 @@ namespace Mono.Debugging.Soft
 			var frames = current_thread.GetFrames();
 			return (frames.Any(f => f.Method.Name == ".cctor" && f.Method.IsSpecialName && f.Method.IsStatic))
 				? StepFilter.None : StepFilter.StaticCtor;
+		}
+
+		/// <summary>
+		/// When a Step request fails (CommandException or other), the VM is still suspended
+		/// but no Step event will ever arrive. Fire a TargetStopped so the upper layer
+		/// (UnityDebugSession / DAP) unblocks instead of hanging forever.
+		/// </summary>
+		void NotifyStepFailed (string reason)
+		{
+			try {
+				DiagLog ($"[DIAG] NotifyStepFailed: emitting TargetStopped to unblock DAP (reason={reason})");
+				var args = new TargetEventArgs (TargetEventType.TargetStopped);
+				args.Process = OnGetProcesses () [0];
+				args.Thread = GetThread (args.Process, current_thread);
+				args.Backtrace = GetThreadBacktrace (current_thread);
+				OnTargetEvent (args);
+			} catch (Exception ex) {
+				DiagLog ($"[DIAG] NotifyStepFailed: failed to emit TargetStopped: {ex.GetType().Name}: {ex.Message}");
+				// Last resort: try to resume VM so Unity doesn't freeze
+				try {
+					vm.Resume ();
+					DiagLog ("[DIAG] NotifyStepFailed: fallback vm.Resume() OK");
+				} catch (Exception rex) {
+					DiagLog ($"[DIAG] NotifyStepFailed: fallback vm.Resume() failed: {rex.Message}");
+				}
+			}
 		}
 
 		void EventHandler ()
