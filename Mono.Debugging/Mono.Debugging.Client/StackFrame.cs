@@ -1,10 +1,12 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
 using Mono.Debugging.Backend;
+using Mono.Debugging.Evaluation;
 
 namespace Mono.Debugging.Client
 {
@@ -390,6 +392,18 @@ namespace Mono.Debugging.Client
 			var values = sourceBacktrace.GetExpressionValues (index, new [] { expression }, options);
 			ObjectValue.ConnectCallbacks (this, values);
 			return values [0];
+		}
+
+		// A null root selects "this". A step with no member name is an array index.
+		public ObjectValue GetValueByPath (string root, IReadOnlyList<(string Member, int Index)> path, EvaluationOptions options)
+		{
+			if (!hasDebugInfo || !(sourceBacktrace is BaseBacktrace backtrace) ||
+				session.GetExpressionEvaluator != null || (options.UseExternalTypeResolver && session.TypeResolverHandler != null))
+				return null;
+			var value = backtrace.GetValueByPath (index, root, path, options);
+			if (value != null)
+				ObjectValue.ConnectCallbacks (this, value);
+			return value;
 		}
 		
 		/// <summary>

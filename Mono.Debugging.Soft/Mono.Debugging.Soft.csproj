@@ -9,7 +9,7 @@
     <AssemblyName>Mono.Debugging.Soft</AssemblyName>
     <SignAssembly>True</SignAssembly>
     <AssemblyOriginatorKeyFile>..\Mono.Debugging\mono.debugging.snk</AssemblyOriginatorKeyFile>
-    <TargetFrameworkVersion>v4.7.2</TargetFrameworkVersion>
+    <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
   </PropertyGroup>
   <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Debug|AnyCPU' ">
     <DebugSymbols>True</DebugSymbols>
@@ -48,6 +48,7 @@
     <Compile Include="ArrayAdaptor.cs" />
     <Compile Include="FieldValueReference.cs" />
     <Compile Include="InstructionBreakpoint.cs" />
+    <Compile Include="MdbSourceIndex.cs" />
     <Compile Include="PropertyValueReference.cs" />
     <Compile Include="SoftDebuggerSession.cs" />
     <Compile Include="VariableValueReference.cs" />

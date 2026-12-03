@@ -50,6 +50,8 @@ namespace Mono.Debugger.Soft
 			domain = vm.GetDomain (info.domain_id);
 		}
 
+		internal TypeMirror CachedType => type;
+
 		public TypeMirror Type {
 			get {
 				if (type == null) {
@@ -85,6 +87,10 @@ namespace Mono.Debugger.Soft
 		}
 
 		public Value[] GetValues (IList<FieldInfoMirror> fields) {
+			return GetValues (fields, null);
+		}
+
+		public Value[] GetValues (IList<FieldInfoMirror> fields, int? stringPreviewLength) {
 			if (fields == null)
 				throw new ArgumentNullException ("fields");
 			foreach (FieldInfoMirror f in fields) {
@@ -96,7 +102,7 @@ namespace Mono.Debugger.Soft
 			for (int i = 0; i < fields.Count; ++i)
 				ids [i] = fields [i].Id;
 			try {
-				return vm.DecodeValues (vm.conn.Object_GetValues (id, ids));
+				return vm.DecodeValues (vm.conn.Object_GetValues (id, ids), stringPreviewLength);
 			} catch (CommandException ex) {
 				if (ex.ErrorCode == ErrorCode.INVALID_FIELDID) {
 					if (fields.Count == 1)

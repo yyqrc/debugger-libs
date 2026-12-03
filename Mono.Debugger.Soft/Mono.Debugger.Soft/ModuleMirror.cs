@@ -5,7 +5,7 @@ namespace Mono.Debugger.Soft
 {
 	public class ModuleMirror : Mirror
 	{
-		ModuleInfo info;
+		volatile ModuleInfo info;
 		Guid guid;
 		AssemblyMirror assembly;
 
@@ -15,6 +15,11 @@ namespace Mono.Debugger.Soft
 		void ReadInfo () {
 			if (info == null)
 				info = vm.conn.Module_GetInfo (id);
+		}
+
+		internal void QueueModuleInfo (Connection.RequestBatch batch) {
+			if (info == null)
+				vm.conn.Module_GetInfo (batch, id, value => info = value);
 		}
 
 		public string Name {

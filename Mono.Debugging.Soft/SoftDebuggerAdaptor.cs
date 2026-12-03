@@ -444,7 +444,7 @@ namespace Mono.Debugging.Soft
 
 		public override ICollectionAdaptor CreateArrayAdaptor (EvaluationContext ctx, object arr)
 		{
-			return new ArrayAdaptor ((ArrayMirror) arr);
+			return new ArrayAdaptor ((ArrayMirror) arr, GetStringPreviewLength (ctx.Options));
 		}
 
 		public override object CreateNullValue (EvaluationContext ctx, object type)
@@ -1321,7 +1321,7 @@ namespace Mono.Debugging.Soft
 			var tupleNames = GetTupleElementNames (objectSource, ctx);
 			bool hasExplicitInterface = false;
 			while (type != null) {
-				var fieldsBatch = new FieldReferenceBatch (co);
+				var fieldsBatch = new FieldReferenceBatch (co, GetStringPreviewLength (ctx.Options));
 				foreach (var field in type.GetFields ()) {
 					if (field.IsStatic && ((bindingFlags & BindingFlags.Static) == 0))
 						continue;
@@ -2727,6 +2727,8 @@ namespace Mono.Debugging.Soft
 			string str;
 
 			if (ctx.Options.EllipsizeStrings) {
+				if (mirror.TryGetPreview (ctx.Options.EllipsizedLength, out var preview, out var truncated))
+					return truncated ? preview + EvaluationOptions.Ellipsis : preview;
 				if (mirror.VirtualMachine.Version.AtLeast (2, 10)) {
 					int length = mirror.Length;
 
@@ -2744,6 +2746,11 @@ namespace Mono.Debugging.Soft
 			}
 
 			return str;
+		}
+
+		static int GetStringPreviewLength (EvaluationOptions options)
+		{
+			return options.EllipsizeStrings && !options.ChunkRawStrings ? options.EllipsizedLength : -1;
 		}
 	}
 

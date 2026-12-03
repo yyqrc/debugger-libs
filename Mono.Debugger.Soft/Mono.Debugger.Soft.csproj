@@ -9,6 +9,7 @@
     <OutputType>Library</OutputType>
     <RootNamespace>Mono.Debugger.Soft</RootNamespace>
     <AssemblyName>Mono.Debugger.Soft</AssemblyName>
+    <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
     <SignAssembly>True</SignAssembly>
     <AssemblyOriginatorKeyFile>mono.snk</AssemblyOriginatorKeyFile>
   </PropertyGroup>

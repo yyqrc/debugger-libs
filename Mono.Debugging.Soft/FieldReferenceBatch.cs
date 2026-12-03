@@ -32,12 +32,18 @@ namespace Mono.Debugging.Soft
 	{
 		readonly object locker = new object ();
 		readonly object obj;
+		readonly int? stringPreviewLength;
 		List<FieldInfoMirror> fields = new List<FieldInfoMirror> ();
 		object[] results;
 
-		public FieldReferenceBatch (object obj)
+		public FieldReferenceBatch (object obj) : this (obj, null)
+		{
+		}
+
+		internal FieldReferenceBatch (object obj, int? stringPreviewLength)
 		{
 			this.obj = obj;
+			this.stringPreviewLength = stringPreviewLength;
 		}
 
 		public void Add (FieldInfoMirror fieldVal)
@@ -51,7 +57,7 @@ namespace Mono.Debugging.Soft
 		{
 			lock (locker) {
 				if (results == null || fields.Count != results.Length)
-					results = ((ObjectMirror)obj).GetValues (fields);
+					results = ((ObjectMirror)obj).GetValues (fields, stringPreviewLength);
 				return results [fields.IndexOf (field)];
 			}
 		}

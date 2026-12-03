@@ -103,6 +103,9 @@ namespace Mono.Debugging.Soft
 			}
 		}
 
+		// A compiler-generated backing field can retain the Property display flag.
+		public override bool RequiresGetterInvocation => false;
+
 		public override string Name {
 			get {
 				return vname ?? field.Name;

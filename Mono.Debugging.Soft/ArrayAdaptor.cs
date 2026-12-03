@@ -34,11 +34,17 @@ namespace Mono.Debugging.Soft
 	public class ArrayAdaptor : ICollectionAdaptor
 	{
 		readonly ArrayMirror array;
+		readonly int? stringPreviewLength;
 		int[] dimensions, bounds;
 		
-		public ArrayAdaptor (ArrayMirror array)
+		public ArrayAdaptor (ArrayMirror array) : this (array, null)
+		{
+		}
+
+		internal ArrayAdaptor (ArrayMirror array, int? stringPreviewLength)
 		{
 			this.array = array;
+			this.stringPreviewLength = stringPreviewLength;
 		}
 
 		public int[] GetLowerBounds ()
@@ -72,7 +78,7 @@ namespace Mono.Debugging.Soft
 		public Array GetElements (int[] indices, int count)
 		{
 			int i = GetIndex (indices);
-			return array.GetValues (i, count).ToArray ();
+			return array.GetValues (i, count, stringPreviewLength).ToArray ();
 		}
 		
 		public void SetElement (int[] indices, object val)

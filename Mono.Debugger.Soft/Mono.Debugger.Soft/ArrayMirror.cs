@@ -57,8 +57,18 @@ namespace Mono.Debugger.Soft
 		}
 
 		void GetLengths () {
-			if (lengths == null)
-				lengths = vm.conn.Array_GetLength (id, out this.rank, out this.lower_bounds);
+			if (System.Threading.Volatile.Read (ref lengths) == null) {
+				var dimensions = vm.conn.Array_GetLength (id, out int dimensionCount, out int[] lowerBounds);
+				CacheDimensions (dimensions, dimensionCount, lowerBounds);
+			}
+		}
+
+		internal void CacheDimensions (int[] dimensions, int dimensionCount, int[] lowerBounds) {
+			if (lengths != null)
+				return;
+			rank = dimensionCount;
+			lower_bounds = lowerBounds;
+			System.Threading.Volatile.Write (ref lengths, dimensions);
 		}
 
 		public Value this [int index] {
@@ -77,10 +87,14 @@ namespace Mono.Debugger.Soft
 		}
 
 		public IList<Value> GetValues (int index, int length) {
+			return GetValues (index, length, null);
+		}
+
+		public IList<Value> GetValues (int index, int length, int? stringPreviewLength) {
 			// FIXME: Multiple dimensions
 				if (index < 0 || index > Length - length)
 					throw new IndexOutOfRangeException ();
-			return vm.DecodeValues (vm.conn.Array_GetValues (id, index, length));
+			return vm.DecodeValues (vm.conn.Array_GetValues (id, index, length), stringPreviewLength);
 		}
 
 		public void SetValues (int index, Value[] values) {

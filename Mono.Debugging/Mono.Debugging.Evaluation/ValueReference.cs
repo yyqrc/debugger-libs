@@ -70,6 +70,8 @@ namespace Mono.Debugging.Evaluation
 			get; set;
 		}
 
+		public virtual bool RequiresGetterInvocation => (Flags & ObjectValueFlags.Property) != 0;
+
 		public EvaluationContext GetContext (EvaluationOptions options)
 		{
 			return Context.WithOptions (options);

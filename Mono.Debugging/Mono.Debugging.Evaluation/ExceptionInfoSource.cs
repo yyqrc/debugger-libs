@@ -52,7 +52,6 @@ namespace Mono.Debugging.Evaluation
 		{
 			options = options.Clone ();
 			options.EllipsizeStrings = false;
-			options.AllowTargetInvoke = true;
 			ctx = ctx.WithOptions (options);
 			string type = ctx.Adapter.GetValueTypeName (ctx, Exception.ObjectValue);
 
@@ -62,6 +61,17 @@ namespace Mono.Debugging.Evaluation
 			ObjectValue messageValue = null;
 			ObjectValue helpLinkValue = null;
 			var exceptionType = ctx.Adapter.GetValueType (ctx, Exception.Value);
+
+			if (!options.AllowTargetInvoke) {
+				// Old agents can leave a pending invocation at a caught exception.
+				// Read the standard exception backing field while the VM is stopped.
+				var message = ctx.Adapter.GetMember (ctx, Exception, exceptionType, Exception.Value, "_message");
+				var text = message?.ObjectValue as string;
+				var value = ObjectValue.CreatePrimitive (null, new ObjectPath ("Message"), "string",
+					new EvaluationResult (text ?? type), ObjectValueFlags.Literal);
+				return ObjectValue.CreateObject (null, new ObjectPath (options.CurrentExceptionTag), type, type,
+					ObjectValueFlags.None, new [] { excInstance, value });
+			}
 
 			// Get the message
 

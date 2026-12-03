@@ -12,12 +12,13 @@ namespace Mono.Debugger.Soft
 {
 	public class MethodMirror : Mirror
 	{
-		string name;
-		MethodInfo info;
-		TypeMirror declaring_type;
-		DebugInfo debug_info;
+		volatile string name;
+		volatile MethodInfo info;
+		volatile TypeMirror declaring_type;
+		volatile DebugInfo debug_info;
 		CustomAttributeDataMirror[] cattrs;
-		ParameterInfoMirror[] param_info;
+		volatile CattrInfo[] prefetched_cattrs;
+		volatile ParameterInfoMirror[] param_info;
 		ParameterInfoMirror ret_param;
 		LocalVariable[] locals;
 		LocalScope[] scopes;
@@ -31,6 +32,38 @@ namespace Mono.Debugger.Soft
 #endif
 
 		internal MethodMirror (VirtualMachine vm, long id) : base (vm, id) {
+		}
+
+		internal void QueueStackMetadata (Connection.RequestBatch batch) {
+			if (name == null)
+				vm.conn.Method_GetName (batch, id, value => name = value);
+			if (declaring_type == null)
+				vm.conn.Method_GetDeclaringType (batch, id, value => declaring_type = vm.GetType (value));
+			if (info == null)
+				vm.conn.Method_GetInfo (batch, id, value => info = value);
+			if (debug_info == null)
+				vm.conn.Method_GetDebugInfo (batch, id, value => debug_info = value);
+			if (param_info == null)
+				vm.conn.Method_GetParamInfo (batch, id, SetParameters);
+			if (vm.Version.AtLeast (2, 21) && cattrs == null && prefetched_cattrs == null)
+				vm.conn.Method_GetCustomAttributes (batch, id, value => prefetched_cattrs = value);
+		}
+
+		internal TypeMirror CachedDeclaringType => declaring_type;
+
+		internal void CollectStackTypes (HashSet<TypeMirror> types) {
+			if (declaring_type != null)
+				types.Add (declaring_type);
+			var parameters = param_info;
+			if (parameters != null) {
+				types.Add (ret_param.ParameterType);
+				foreach (var parameter in parameters)
+					types.Add (parameter.ParameterType);
+			}
+			var genericArgs = info?.type_args;
+			if (genericArgs != null)
+				foreach (long arg in genericArgs)
+					types.Add (vm.GetType (arg));
 		}
 
 		public string Name {
@@ -106,9 +139,10 @@ namespace Mono.Debugger.Soft
 
 			// FIXME: Handle inherit
 			if (cattrs == null) {
-				CattrInfo[] info = vm.conn.Method_GetCustomAttributes (id, 0, false);
+				CattrInfo[] info = prefetched_cattrs ?? vm.conn.Method_GetCustomAttributes (id, 0, false);
 				cattrs = CustomAttributeDataMirror.Create (vm, info);
 			}
+			prefetched_cattrs = null;
 			var res = new List<CustomAttributeDataMirror> ();
 			foreach (var attr in cattrs)
 				if (type == null || attr.Constructor.DeclaringType == type)
@@ -225,24 +259,24 @@ namespace Mono.Debugger.Soft
 		}
 
 		public ParameterInfoMirror[] GetParameters () {
-			if (param_info == null) {
-				var pi = vm.conn.Method_GetParamInfo (id);
-				param_info = new ParameterInfoMirror [pi.param_count];
-				// Return
-				ret_param = new ParameterInfoMirror (this, -1, vm.GetType (pi.ret_type), null, ParameterAttributes.Retval);
-				// FIXME: this
-				// FIXME: Attributes
-				for (int i = 0; i < pi.param_count; ++i) {
-					param_info [i] = new ParameterInfoMirror (this, i, vm.GetType (pi.param_types [i]), pi.param_names [i], 0);
-				}
-			}
-
+			if (param_info == null)
+				SetParameters (vm.conn.Method_GetParamInfo (id));
 			return param_info;
+		}
+
+		void SetParameters (ParamInfo pi) {
+			if (param_info != null)
+				return;
+			var parameters = new ParameterInfoMirror [pi.param_count];
+			for (int i = 0; i < parameters.Length; ++i)
+				parameters [i] = new ParameterInfoMirror (this, i, vm.GetType (pi.param_types [i]), pi.param_names [i], 0);
+			ret_param = new ParameterInfoMirror (this, -1, vm.GetType (pi.ret_type), null, ParameterAttributes.Retval);
+			param_info = parameters;
 		}
 
 		public ParameterInfoMirror ReturnParameter {
 			get {
-				if (ret_param == null)
+				if (param_info == null)
 					GetParameters ();
 				return ret_param;
 			}

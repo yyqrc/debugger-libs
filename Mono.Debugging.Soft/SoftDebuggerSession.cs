@@ -37,6 +37,7 @@ using System.Reflection;
 using System.Net.Sockets;
 using System.Globalization;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 
@@ -53,31 +54,42 @@ namespace Mono.Debugging.Soft
 {
 	public class SoftDebuggerSession : DebuggerSession
 	{
-		static readonly string DiagLogPath = System.IO.Path.Combine(
-			System.IO.Path.GetDirectoryName(System.Reflection.Assembly.GetEntryAssembly()?.Location ?? System.Reflection.Assembly.GetExecutingAssembly().Location),
-			"SoftDebugger-diag.txt");
+		static readonly bool DiagnosticsEnabled = ReadSwitch ("UNITY_DEBUG_DIAG");
 
-		static void DiagLog(string msg)
+		static bool ReadSwitch (string name)
+		{
+			var value = Environment.GetEnvironmentVariable (name);
+			return value == "1" || string.Equals (value, "true", StringComparison.OrdinalIgnoreCase);
+		}
+
+		static void DiagLog (string msg)
+		{
+			if (DiagnosticsEnabled)
+				LogDebuggerMessage (msg);
+		}
+
+		static void LogDebuggerMessage (string msg)
 		{
 			try {
-				var line = $"{DateTime.Now:HH:mm:ss.fff}: {msg}\n";
-				var buf = System.Text.Encoding.UTF8.GetBytes(line);
-				using (var fs = new System.IO.FileStream(DiagLogPath, System.IO.FileMode.Append, System.IO.FileAccess.Write, System.IO.FileShare.ReadWrite))
-					fs.Write(buf, 0, buf.Length);
+				DebuggerLoggingService.CustomLogger?.LogMessage ("{0}", msg);
 			} catch { }
 		}
 
 		readonly Dictionary<AppDomainMirror, HashSet<AssemblyMirror>> domainAssembliesToUnload = new Dictionary<AppDomainMirror, HashSet<AssemblyMirror>> ();
+		readonly Dictionary<AssemblyMirror, MdbSourceIndex> legacySymbols = new Dictionary<AssemblyMirror, MdbSourceIndex> ();
+		bool legacySymbolLookup, legacyTypeLoadEnabled, vmStartWasNotSuspended;
 		readonly Dictionary<Tuple<TypeMirror, string>, MethodMirror[]> overloadResolveCache = new Dictionary<Tuple<TypeMirror, string>, MethodMirror[]> ();
 		readonly Dictionary<string, List<TypeMirror>> source_to_type = new Dictionary<string, List<TypeMirror>> (PathComparer);
 		readonly Dictionary<long,ObjectMirror> activeExceptionsByThread = new Dictionary<long, ObjectMirror> ();
-		readonly Dictionary<EventRequest, BreakInfo> breakpoints = new Dictionary<EventRequest, BreakInfo> ();
+		readonly ConcurrentDictionary<EventRequest, BreakInfo> breakpoints = new ConcurrentDictionary<EventRequest, BreakInfo> ();
 		readonly Dictionary<TypeMirror, string[]> type_to_source = new Dictionary<TypeMirror, string[]> ();
 		readonly Dictionary<string, List<TypeMirror>> aliases = new Dictionary<string, List<TypeMirror>> ();
 		readonly Dictionary<string, List<TypeMirror>> types = new Dictionary<string, List<TypeMirror>> ();
 		readonly LinkedList<List<Event>> queuedEventSets = new LinkedList<List<Event>> ();
 		readonly Dictionary<long,long> localThreadIds = new Dictionary<long, long> ();
 		readonly List<BreakInfo> pending_bes = new List<BreakInfo> ();
+		readonly object eventResumeLock = new object ();
+		int deferredEventResumes;
 		TypeLoadEventRequest typeLoadReq, typeLoadTypeNameReq;
 		ExceptionEventRequest unhandledExceptionRequest;
 		Dictionary<string, string> assemblyPathMap;
@@ -610,10 +622,10 @@ namespace Mono.Debugging.Soft
 				//Mono < 2.6.3 doesn't support catching unhandled exceptions
 			}
 
-			if (machine.Version.AtLeast (2, 9)) {
-				/* Created later */
-			} else {
-				machine.EnableEvents (EventType.TypeLoad);
+			if (!machine.Version.AtLeast (2, 9)) {
+				legacySymbolLookup = !ReadSwitch ("UNITY_DEBUG_LEGACY_TYPELOAD");
+				if (!legacySymbolLookup)
+					EnableLegacyTypeLoadFallback ("UNITY_DEBUG_LEGACY_TYPELOAD is enabled");
 			}
 			
 			started = true;
@@ -706,9 +718,44 @@ namespace Mono.Debugging.Soft
 
 		protected virtual void OnResumed ()
 		{
-			current_threads = null;
-			current_thread = null;
+			lock (eventResumeLock) {
+				current_threads = null;
+				current_thread = null;
+			}
 			activeExceptionsByThread.Clear ();
+		}
+
+		void ResumeVM (bool ignoreNotSuspendedOnPrimary = false)
+		{
+			int extra;
+			lock (eventResumeLock) {
+				extra = deferredEventResumes;
+				deferredEventResumes = 0;
+			}
+
+			try {
+				vm.Resume ();
+			} catch (VMNotSuspendedException) when (ignoreNotSuspendedOnPrimary) {
+				return;
+			}
+
+			for (int i = 0; i < extra; i++) {
+				try {
+					vm.Resume ();
+				} catch (VMNotSuspendedException) {
+					break;
+				}
+			}
+		}
+
+		public void ResumeForDisconnect ()
+		{
+			lock (eventResumeLock) {
+				current_threads = null;
+				current_thread = null;
+			}
+			if (vm != null && !IsRunning && !HasExited)
+				ResumeVM (ignoreNotSuspendedOnPrimary: true);
 		}
 		
 		public VirtualMachine VirtualMachine {
@@ -786,7 +833,7 @@ namespace Mono.Debugging.Soft
 				try {
 					Adaptor.CancelAsyncOperations (); // This call can block, so it has to run in background thread to avoid keeping the main session lock
 					OnResumed ();
-					vm.Resume ();
+					ResumeVM ();
 					DequeueEventsForFirstThread ();
 				} catch (Exception ex) {
 					if (!HandleException (ex) && outputOptions.ExceptionMessage)
@@ -1141,6 +1188,12 @@ namespace Mono.Debugging.Soft
 		
 		protected override BreakEventInfo OnInsertBreakEvent (BreakEvent breakEvent)
 		{
+			lock (SessionLock)
+				return InsertBreakEvent (breakEvent);
+		}
+
+		BreakEventInfo InsertBreakEvent (BreakEvent breakEvent)
+		{
 			var breakInfo = new BreakInfo ();
 
 			if (HasExited) {
@@ -1149,24 +1202,11 @@ namespace Mono.Debugging.Soft
 			}
 
 			if (breakEvent is FunctionBreakpoint function) {
-				foreach (var method in FindMethodsByName (function.FunctionName, function.ParamTypes)) {
-					if (!ResolveFunctionBreakpoint (breakInfo, function, method)) {
-						breakInfo.SetStatus (BreakEventStatus.NotBound, null);
-					}
-				}
-
-				// FIXME: handle types like GenericType<>, GenericType<SomeOtherType>, and GenericType<...>+NestedGenricType<...>
-				var openParen = function.FunctionName.IndexOf ('(');
-				int dot;
-
-				if (openParen != -1) {
-					//Handle stuff like SomeNamespace.SomeType.Method(SomeOtherNamespace.SomeOtherType)
-					dot = function.FunctionName.LastIndexOf ('.', openParen);
-				} else {
-					dot = function.FunctionName.LastIndexOf ('.');
-				}
-				if (dot != -1)
-					breakInfo.TypeName = function.FunctionName.Substring (0, dot);
+				GetFunctionNames (function.FunctionName, out breakInfo.TypeName, out var methodName);
+				foreach (var method in FindMethodsByName (breakInfo.TypeName, methodName, function.ParamTypes))
+					ResolveFunctionBreakpoint (breakInfo, function, method);
+				if (breakInfo.Requests.Count == 0)
+					breakInfo.SetStatus (BreakEventStatus.NotBound, null);
 
 				lock (pending_bes) {
 					pending_bes.Add (breakInfo);
@@ -1216,7 +1256,9 @@ namespace Mono.Debugging.Soft
 						breakInfo.SetStatus (BreakEventStatus.NotBound, null);
 				}
 			} else if (breakEvent is Catchpoint catchpoint) {
-				if (!types.ContainsKey (catchpoint.ExceptionName)) {
+				if (legacySymbolLookup) {
+					DiscoverLegacyTypesByName (catchpoint.ExceptionName);
+				} else if (!types.ContainsKey (catchpoint.ExceptionName)) {
 					//
 					// Same as in FindLocationByFile (), fetch types matching the type name
 					if (vm.Version.AtLeast (2, 9)) {
@@ -1240,7 +1282,106 @@ namespace Mono.Debugging.Soft
 				}
 			}
 			UpdateTypeLoadFilters ();
+			if (DiagnosticsEnabled) {
+				if (breakEvent is FunctionBreakpoint functionBreakpoint)
+					DiagLog ($"[DIAG] Function breakpoint {functionBreakpoint.FunctionName}: {breakInfo.Status}");
+				else if (breakEvent is Breakpoint sourceBreakpoint)
+					DiagLog ($"[DIAG] Breakpoint {sourceBreakpoint.FileName}:{sourceBreakpoint.Line}: {breakInfo.Status}");
+				else if (breakEvent is Catchpoint exceptionBreakpoint)
+					DiagLog ($"[DIAG] Catchpoint {exceptionBreakpoint.ExceptionName}: {breakInfo.Status}");
+			}
 			return breakInfo;
+		}
+
+		void EnableLegacyTypeLoadFallback (string reason)
+		{
+			if (legacyTypeLoadEnabled)
+				return;
+			vm.EnableEvents (EventType.TypeLoad);
+			legacyTypeLoadEnabled = true;
+			LogDebuggerMessage ("Legacy TypeLoad enabled: " + reason);
+		}
+
+		AssemblyMirror[] GetRegisteredAssemblies ()
+		{
+			lock (domainAssembliesToUnload)
+				return domainAssembliesToUnload.Values.SelectMany (assemblies => assemblies).ToArray ();
+		}
+
+		void DiscoverLegacyTypesByName (string name)
+		{
+			foreach (var assembly in GetRegisteredAssemblies ()) {
+				var type = GetLegacyType (assembly, name);
+				if (type != null)
+					ResolveNewTypeBreakpoints (type);
+			}
+		}
+
+		static TypeMirror GetLegacyType (AssemblyMirror assembly, string name)
+		{
+			try {
+				return assembly.GetType (name, false, false);
+			} catch (CommandException ex) when (ex.ErrorCode == ErrorCode.ERR_UNLOADED) {
+				return null;
+			}
+		}
+
+		string[] GetLegacySourceTypeNames (AssemblyMirror assembly, string filename, out bool localSymbols)
+		{
+			try {
+				if (!legacySymbols.TryGetValue (assembly, out var index)) {
+					index = MdbSourceIndex.TryOpen (GetAssemblyLocation (assembly));
+					legacySymbols.Add (assembly, index);
+				}
+				localSymbols = index != null;
+				if (localSymbols)
+					return index.GetTypeNames (filename, () => assembly.ManifestModule.ModuleVersionId);
+			} catch (Exception ex) when (MdbSourceIndex.IsSymbolReadError (ex) ||
+				(ex is CommandException command && command.ErrorCode == ErrorCode.ERR_UNLOADED)) {
+				legacySymbols [assembly] = null;
+				localSymbols = false;
+			}
+			return Array.Empty<string> ();
+		}
+
+		void DiscoverLegacyTypesBySource (string filename)
+		{
+			bool missingCandidate = false;
+			bool foundCandidate = false;
+			bool uncoveredAssembly = false;
+			foreach (var assembly in GetRegisteredAssemblies ()) {
+				var names = GetLegacySourceTypeNames (assembly, filename, out var localSymbols);
+				uncoveredAssembly |= !localSymbols && IsLegacyAssemblyUncovered (assembly);
+				foreach (var name in names) {
+					var type = GetLegacyType (assembly, name);
+					if (type == null) {
+						missingCandidate = true;
+						continue;
+					}
+					ResolveNewTypeBreakpoints (type);
+					foundCandidate = true;
+				}
+			}
+			if (missingCandidate || (!foundCandidate && uncoveredAssembly))
+				EnableLegacyTypeLoadFallback ("local Mono symbols could not resolve " + filename);
+		}
+
+		bool IsLegacyAssemblyUncovered (AssemblyMirror assembly)
+		{
+			var path = GetAssemblyLocation (assembly);
+			// Mono emits this internal metadata image when it creates a domain.
+			if (path == "__MetadataTypes")
+				return false;
+			if (!File.Exists (path))
+				return true;
+			// The runtime can ship assemblies without symbols. A missing
+			// framework sidecar says nothing about a pending project breakpoint.
+			var corlibPath = GetAssemblyLocation (vm.RootDomain.Corlib);
+			if (string.IsNullOrEmpty (corlibPath))
+				return true;
+			var runtimeFolder = Path.GetDirectoryName (Path.GetDirectoryName (corlibPath));
+			return string.IsNullOrEmpty (runtimeFolder) ||
+				!path.StartsWith (runtimeFolder + Path.DirectorySeparatorChar, IgnoreFilenameCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 		}
 
 		void UpdateTypeLoadFilters()
@@ -1331,7 +1472,7 @@ namespace Mono.Debugging.Soft
 			if (bi.Requests.Count != 0) {
 				foreach (var request in bi.Requests.Keys) {
 					request.Enabled = false;
-					breakpoints.Remove (request);
+					breakpoints.TryRemove (request, out _);
 				}
 
 				RemoveQueuedBreakEvents (bi.Requests);
@@ -1408,8 +1549,11 @@ namespace Mono.Debugging.Soft
 
 		public void EnableException(string exceptionType, bool caught = true)
 		{
+			lock (SessionLock)
 			lock (exceptionRequests) {
-				if (!types.ContainsKey (exceptionType)) {
+				if (legacySymbolLookup) {
+					DiscoverLegacyTypesByName (exceptionType);
+				} else if (!types.ContainsKey (exceptionType)) {
 					if (vm.Version.AtLeast (2, 9)) {
 						try {
 							foreach (TypeMirror t in vm.GetTypes (exceptionType, false))
@@ -1595,47 +1739,40 @@ namespace Mono.Debugging.Soft
 			return vm.Version.AtLeast (2, 12) && method.IsGenericMethod;
 		}
 
-		//If paramType == null all overloads are returned
-		IEnumerable<MethodMirror> FindMethodsByName (string function, string[] paramTypes)
+		static void GetFunctionNames (string function, out string typeName, out string methodName)
 		{
-			if (!started)
+			var end = function.IndexOf ('(');
+			if (end == -1)
+				end = function.Length;
+			var dot = end > 0 ? function.LastIndexOf ('.', end - 1) : -1;
+			typeName = dot > 0 && dot + 1 < end ? function.Substring (0, dot) : null;
+			methodName = typeName != null ? function.Substring (dot + 1, end - dot - 1) : null;
+		}
+
+		// If paramTypes is null, all overloads are returned.
+		IEnumerable<MethodMirror> FindMethodsByName (string typeName, string methodName, string[] paramTypes)
+		{
+			if (!started || typeName == null)
 				yield break;
-			
+
 			if (vm.Version.AtLeast (2, 9)) {
-				var bracket = function.IndexOf ('(');
-				int dot;
-				if (bracket != -1) {
-					//Handle stuff like SomeNamespace.SomeType.Method(SomeOtherNamespace.SomeOtherType)
-					dot = function.LastIndexOf ('.', bracket);
-				} else {
-					dot = function.LastIndexOf ('.');
-				}
-				if (dot == -1 || dot + 1 == function.Length)
-					yield break;
-
-				// FIXME: handle types like GenericType<>, GenericType<SomeOtherType>, and GenericType<...>+NestedGenricType<...>
-				string methodName;
-				string typeName = function.Substring (0, dot);
-				if (bracket == -1) {
-					methodName = function.Substring (dot + 1);
-				} else {
-					methodName = function.Substring (dot + 1, bracket - (dot + 1));
-				}
-
-				// FIXME: need a way of querying all types so we can substring match typeName (e.g. user may have typed "Console" instead of "System.Console")
-				foreach (var type in vm.GetTypes (typeName, false)) {
+				foreach (var type in vm.GetTypes (typeName, false))
 					ProcessType (type);
-					
-					foreach (var method in type.GetMethodsByNameFlags (methodName, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static, false)) {
-						if (!CheckMethodParams (method, paramTypes))
-							continue;
-						
-						yield return method;
-					}
-				}
+			} else if (legacySymbolLookup) {
+				DiscoverLegacyTypesByName (typeName);
 			}
-			
-			yield break;
+
+			if (types.TryGetValue (typeName, out var mirrors)) {
+				foreach (var type in mirrors)
+					foreach (var method in FindMethodsByName (type, methodName, paramTypes))
+						yield return method;
+			}
+		}
+
+		static IEnumerable<MethodMirror> FindMethodsByName (TypeMirror type, string methodName, string[] paramTypes)
+		{
+			return type.GetMethodsByNameFlags (methodName, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static, false)
+				.Where (method => CheckMethodParams (method, paramTypes));
 		}
 		
 		IList<Location> FindLocationsByFile (string file, int line, int column, out bool genericTypeOrMethod, out bool insideLoadedRange)
@@ -1698,6 +1835,8 @@ namespace Mono.Debugging.Soft
 				
 				foreach (TypeMirror t in typesInFile)
 					ProcessType (t);
+			} else if (legacySymbolLookup) {
+				DiscoverLegacyTypesBySource (filename);
 			}
 		}
 
@@ -1744,7 +1883,7 @@ namespace Mono.Debugging.Soft
 				}
 				currentStepRequest = req;
 				OnResumed ();
-				vm.Resume ();
+				ResumeVM ();
 				DequeueEventsForFirstThread ();
 			} catch (CommandException ex) {
 				string reason;
@@ -1757,13 +1896,13 @@ namespace Mono.Debugging.Soft
 				default: reason = ex.ErrorCode.ToString (); break;
 				}
 
-				DiagLog ($"[DIAG] Step FAILED: {reason} (ErrorCode={ex.ErrorCode}, depth={depth}, size={size}, thread={current_thread?.Id})");
+				LogDebuggerMessage ($"Step FAILED: {reason} (ErrorCode={ex.ErrorCode}, depth={depth}, size={size}, thread={current_thread?.Id})");
 				if (outputOptions.ExceptionMessage)
 					OnDebuggerOutput (true, string.Format ("Step request failed: {0}.", reason));
 				DebuggerLoggingService.LogError ("Step request failed", ex);
 				NotifyStepFailed (reason);
 			} catch (Exception ex) {
-				DiagLog ($"[DIAG] Step FAILED (exception): {ex.GetType().Name}: {ex.Message}, thread={current_thread?.Id}");
+				LogDebuggerMessage ($"Step FAILED (exception): {ex.GetType().Name}: {ex.Message}, thread={current_thread?.Id}");
 				if (outputOptions.ExceptionMessage)
 					OnDebuggerOutput(true, string.Format ("Step request failed: {0}", ex.Message));
 				DebuggerLoggingService.LogError ("Step request failed", ex);
@@ -1786,20 +1925,21 @@ namespace Mono.Debugging.Soft
 		void NotifyStepFailed (string reason)
 		{
 			try {
-				DiagLog ($"[DIAG] NotifyStepFailed: emitting TargetStopped to unblock DAP (reason={reason})");
+				if (DiagnosticsEnabled)
+					DiagLog ($"[DIAG] NotifyStepFailed: emitting TargetStopped to unblock DAP (reason={reason})");
 				var args = new TargetEventArgs (TargetEventType.TargetStopped);
 				args.Process = OnGetProcesses () [0];
 				args.Thread = GetThread (args.Process, current_thread);
 				args.Backtrace = GetThreadBacktrace (current_thread);
 				OnTargetEvent (args);
 			} catch (Exception ex) {
-				DiagLog ($"[DIAG] NotifyStepFailed: failed to emit TargetStopped: {ex.GetType().Name}: {ex.Message}");
+				LogDebuggerMessage ($"NotifyStepFailed: failed to emit TargetStopped: {ex.GetType().Name}: {ex.Message}");
 				// Last resort: try to resume VM so Unity doesn't freeze
 				try {
 					vm.Resume ();
 					DiagLog ("[DIAG] NotifyStepFailed: fallback vm.Resume() OK");
 				} catch (Exception rex) {
-					DiagLog ($"[DIAG] NotifyStepFailed: fallback vm.Resume() failed: {rex.Message}");
+					LogDebuggerMessage ($"NotifyStepFailed: fallback vm.Resume() failed: {rex.Message}");
 				}
 			}
 		}
@@ -1814,18 +1954,21 @@ namespace Mono.Debugging.Soft
 					DiagLog("[DIAG] EventHandler: waiting for next event...");
 					EventSet e = vm.GetNextEventSet ();
 					var type = e[0].EventType;
-					DiagLog($"[DIAG] EventHandler: got event {type}, count={e.Events.Length}, suspendPolicy={e.SuspendPolicy}");
+					if (DiagnosticsEnabled)
+						DiagLog($"[DIAG] EventHandler: got event {type}, count={e.Events.Length}, suspendPolicy={e.SuspendPolicy}");
 					if (type == EventType.VMDeath || type == EventType.VMDisconnect) {
-						DiagLog($"[DIAG] EventHandler: {type}, exiting loop");
+						if (DiagnosticsEnabled)
+							DiagLog($"[DIAG] EventHandler: {type}, exiting loop");
 						if (type == EventType.VMDeath && vm.Version.AtLeast (2, 27)) {
 							exit_code = ((VMDeathEvent) e[0]).ExitCode;
 						}
 						break;
 					}
 					HandleEventSet (e);
-					DiagLog($"[DIAG] EventHandler: HandleEventSet({type}) returned");
+					if (DiagnosticsEnabled)
+						DiagLog($"[DIAG] EventHandler: HandleEventSet({type}) returned");
 				} catch (Exception ex) {
-					DiagLog($"[DIAG] EventHandler: exception: {ex.GetType().Name}: {ex.Message}\n{ex.StackTrace}");
+					LogDebuggerMessage($"EventHandler: exception: {ex.GetType().Name}: {ex.Message}\n{ex.StackTrace}");
 					if (HasExited)
 						break;
 
@@ -1871,7 +2014,8 @@ namespace Mono.Debugging.Soft
 		void HandleEventSet (EventSet es)
 		{
 			var type = es[0].EventType;
-			DiagLog($"[DIAG] HandleEventSet: type={type}, suspendPolicy={es.SuspendPolicy}, events={es.Events.Length}");
+			if (DiagnosticsEnabled)
+				DiagLog($"[DIAG] HandleEventSet: type={type}, suspendPolicy={es.SuspendPolicy}, events={es.Events.Length}");
 
 #if DEBUG_EVENT_QUEUEING
 			if (type != TypeLoadEvent)
@@ -1884,7 +2028,8 @@ namespace Mono.Debugging.Soft
 			//
 			bool isBreakEvent = type == EventType.Step || type == EventType.Breakpoint || type == EventType.Exception || type == EventType.UserBreak;
 			if (isBreakEvent) {
-				DiagLog($"[DIAG] HandleEventSet: isBreakEvent=true, current_thread={current_thread?.Id}, event_thread={es[0].Thread?.Id}");
+				if (DiagnosticsEnabled)
+					DiagLog($"[DIAG] HandleEventSet: isBreakEvent=true, current_thread={current_thread?.Id}, event_thread={es[0].Thread?.Id}");
 				if (current_thread != null && es[0].Thread.Id != current_thread.Id) {
 					DiagLog("[DIAG] HandleEventSet: queuing break event (different thread)");
 					QueueBreakEventSet (es.Events);
@@ -1893,18 +2038,19 @@ namespace Mono.Debugging.Soft
 					try {
 						HandleBreakEventSet (es.Events, false);
 					} catch (Exception ex) {
-						DiagLog($"[DIAG] HandleBreakEventSet FAILED: {ex.GetType().Name}: {ex.Message}\n{ex.StackTrace}");
+						LogDebuggerMessage($"HandleBreakEventSet FAILED: {ex.GetType().Name}: {ex.Message}\n{ex.StackTrace}");
 						// Break event handler crashed — the VM is still suspended (SuspendPolicy=All).
 						// We MUST resume, otherwise Unity main thread stays frozen forever.
 						try {
 							DiagLog("[DIAG] HandleBreakEventSet: safety vm.Resume() after exception");
-							current_thread = null;
-							vm.Resume ();
+							lock (eventResumeLock)
+								current_thread = null;
+							ResumeVM ();
 							DiagLog("[DIAG] HandleBreakEventSet: safety vm.Resume() OK");
 						} catch (VMNotSuspendedException) {
 							DiagLog("[DIAG] HandleBreakEventSet: safety vm.Resume() — already resumed");
 						} catch (Exception resumeEx) {
-							DiagLog($"[DIAG] HandleBreakEventSet: safety vm.Resume() FAILED: {resumeEx.GetType().Name}: {resumeEx.Message}");
+							LogDebuggerMessage($"HandleBreakEventSet: safety vm.Resume() FAILED: {resumeEx.GetType().Name}: {resumeEx.Message}");
 						}
 						throw; // re-throw so EventHandler's catch can log it
 					}
@@ -1923,7 +2069,7 @@ namespace Mono.Debugging.Soft
 				HandleVMStartEvents (Array.ConvertAll (es.Events, item => (VMStartEvent)item));
 				break;
 			case EventType.TypeLoad:
-				HandleTypeLoadEvents (Array.ConvertAll (es.Events, item => (TypeLoadEvent)item));
+				HandleTypeLoadEvents (es.Events);
 				break;
 			case EventType.ThreadStart:
 				HandleThreadStartEvents (Array.ConvertAll (es.Events, item => (ThreadStartEvent)item));
@@ -1940,19 +2086,35 @@ namespace Mono.Debugging.Soft
 			}
 
 			try {
-				var needResume = !vm.Version.AtLeast (2, 55) || es.SuspendPolicy != SuspendPolicy.None;
-				DiagLog($"[DIAG] HandleEventSet: post-handler, vmVersion={vm.Version.MajorVersion}.{vm.Version.MinorVersion}, needResume={needResume}");
+				// Probe before OnStarted() binds breakpoints whether VMStart actually suspended the VM.
+				// In suspend=n attach mode (Unity), calling vm.Resume() after HandleVMStartEvents would
+				// otherwise resume a breakpoint that hit right after OnStarted() bound it.
+				var needResume = type == EventType.VMStart
+					? !vmStartWasNotSuspended && (!vm.Version.AtLeast (2, 55) || es.SuspendPolicy != SuspendPolicy.None)
+					: (!vm.Version.AtLeast (2, 55) || es.SuspendPolicy != SuspendPolicy.None);
+				bool deferResume = false;
 				if (needResume) {
+					lock (eventResumeLock) {
+						if (current_thread != null) {
+							deferredEventResumes++;
+							deferResume = true;
+						}
+					}
+				}
+				if (DiagnosticsEnabled)
+					DiagLog($"[DIAG] HandleEventSet: post-handler, vmVersion={vm.Version.MajorVersion}.{vm.Version.MinorVersion}, needResume={needResume}, deferResume={deferResume}");
+				if (needResume && !deferResume) {
 					DiagLog("[DIAG] HandleEventSet: calling vm.Resume()");
 					vm.Resume ();
 					DiagLog("[DIAG] HandleEventSet: vm.Resume() returned OK");
 				}
 			} catch (VMNotSuspendedException ex) {
-				DiagLog($"[DIAG] HandleEventSet: VMNotSuspendedException after {type}");
+				if (DiagnosticsEnabled)
+					DiagLog($"[DIAG] HandleEventSet: VMNotSuspendedException after {type}");
 				if (type != EventType.VMStart && vm.Version.AtLeast (2, 2))
 					throw;
 			} catch (Exception ex) {
-				DiagLog($"[DIAG] HandleEventSet: Resume exception: {ex.GetType().Name}: {ex.Message}");
+				LogDebuggerMessage($"HandleEventSet: Resume exception: {ex.GetType().Name}: {ex.Message}");
 				throw;
 			}
 		}
@@ -2186,7 +2348,7 @@ namespace Mono.Debugging.Soft
 						if (hasBreakInfo) {
 							if (currentStepRequest != null &&
 							    currentStepRequest.Depth != StepDepth.Out &&
-							    binfo.Location.ILOffset == currentAddress && 
+							    binfo.Location?.ILOffset == currentAddress &&
 							    e.Thread.Id == currentStepRequest.Thread.Id &&
 								currentStackDepth == e.Thread.GetFrames ().Length)
 								redoCurrentStep = true;
@@ -2218,8 +2380,9 @@ namespace Mono.Debugging.Soft
 				Step (depth, size);
 			} else if (resume) {
 				// all breakpoints were conditional and evaluated as false
-				current_thread = null;
-				vm.Resume ();
+				lock (eventResumeLock)
+					current_thread = null;
+				ResumeVM ();
 				DequeueEventsForFirstThread ();
 			} else {
 				if (currentStepRequest != null) {
@@ -2227,7 +2390,8 @@ namespace Mono.Debugging.Soft
 					currentStepRequest = null;
 				}
 				
-				current_thread = recent_thread = es[0].Thread;
+				lock (eventResumeLock)
+					current_thread = recent_thread = es[0].Thread;
 				
 				if (exception != null)
 					activeExceptionsByThread [current_thread.ThreadId] = exception;
@@ -2243,8 +2407,9 @@ namespace Mono.Debugging.Soft
 
 					if (frame != null && steppedInto) {
 						if (ContinueOnStepInto (frame.StackFrame.Method)) {
-							current_thread = null;
-							vm.Resume ();
+							lock (eventResumeLock)
+								current_thread = null;
+							ResumeVM ();
 							DequeueEventsForFirstThread ();
 							return;
 						}
@@ -2270,8 +2435,9 @@ namespace Mono.Debugging.Soft
 							stepOut = true;
 						}
 					} else if (etype == TargetEventType.TargetHitBreakpoint && breakEvent != null && !breakEvent.NonUserBreakpoint && IgnoreBreakpoint (frame.StackFrame.Method)) {
-						current_thread = null;
-						vm.Resume ();
+						lock (eventResumeLock)
+							current_thread = null;
+						ResumeVM ();
 						DequeueEventsForFirstThread ();
 						return;
 					}
@@ -2318,15 +2484,54 @@ namespace Mono.Debugging.Soft
 				string flagExt = isExternal ? " [External]" : "";
 				OnDebuggerOutput (false, string.Format ("Loaded assembly: {0}{1}\n", asm.Location, flagExt));
 			}
+
+			if (legacySymbolLookup)
+				lock (SessionLock)
+					ResolveLegacyAssemblyBreakpoints (asm);
 		}
 
-		void RegisterAssembly (AssemblyMirror asm)
+		void ResolveLegacyAssemblyBreakpoints (AssemblyMirror assembly)
 		{
-			var domain = vm.Version.AtLeast (2, 45) ? asm.Domain : asm.GetAssemblyObject ().Domain;
-			if (domainAssembliesToUnload.TryGetValue (domain, out var asmList)) {
+			if (pending_bes.Count == 0)
+				return;
+
+			var sourceNames = new Dictionary<string, string> (StringComparer.Ordinal);
+			var files = pending_bes.Where (bi => bi.FileName != null).Select (bi => Path.GetFileName (bi.FileName)).Distinct (PathComparer);
+			foreach (var file in files) {
+				var candidates = GetLegacySourceTypeNames (assembly, file, out var localSymbols);
+				foreach (var candidate in candidates)
+					sourceNames [candidate] = file;
+				if (!localSymbols && !legacyTypeLoadEnabled && IsLegacyAssemblyUncovered (assembly) &&
+					pending_bes.Any (bi => bi.FileName != null && bi.Requests.Count == 0 && PathComparer.Equals (Path.GetFileName (bi.FileName), file)))
+					EnableLegacyTypeLoadFallback ("local Mono symbols could not resolve " + file + " in " + GetAssemblyLocation (assembly));
+			}
+			var names = sourceNames.Keys.Union (pending_bes.Select (bi => bi.TypeName).Where (name => name != null), StringComparer.Ordinal);
+			foreach (var name in names) {
+				var type = GetLegacyType (assembly, name);
+				if (type != null)
+					ResolveNewTypeBreakpoints (type);
+				else if (sourceNames.TryGetValue (name, out var file))
+					EnableLegacyTypeLoadFallback ("local Mono symbols could not resolve " + file + " in " + GetAssemblyLocation (assembly));
+			}
+		}
+
+		void RegisterAssembly (AssemblyMirror asm, AppDomainMirror domain = null)
+		{
+			lock (domainAssembliesToUnload) {
+				// The assembly is usually already registered by AssemblyLoad or an
+				// earlier TypeLoad. The legacy domain lookup makes a remote call.
+				foreach (var assemblies in domainAssembliesToUnload.Values) {
+					if (assemblies.Contains (asm))
+						return;
+				}
+
+				if (domain == null)
+					domain = vm.Version.AtLeast (2, 45) ? asm.Domain : asm.GetAssemblyObject ().Domain;
+				if (!domainAssembliesToUnload.TryGetValue (domain, out var asmList)) {
+					asmList = new HashSet<AssemblyMirror> ();
+					domainAssembliesToUnload.Add (domain, asmList);
+				}
 				asmList.Add (asm);
-			} else {
-				domainAssembliesToUnload.Add (domain, new HashSet<AssemblyMirror> (new [] { asm }));
 			}
 		}
 
@@ -2335,30 +2540,38 @@ namespace Mono.Debugging.Soft
 			var domain = events [0].Domain;
 			if (events.Length > 1 && events.Any (a => a.Domain != domain))
 				throw new InvalidOperationException ("Simultaneous DomainUnloadEvents for multiple domains");
-			if (domainAssembliesToUnload.TryGetValue (domain, out var asmList)) {
-				foreach (var asm in asmList) {
-					HandleAssemblyUnloadEvents (asm);
+			lock (SessionLock) {
+				HashSet<AssemblyMirror> asmList;
+				lock (domainAssembliesToUnload) {
+					if (!domainAssembliesToUnload.TryGetValue (domain, out asmList))
+						return;
+					domainAssembliesToUnload.Remove (domain);
 				}
+				foreach (var asm in asmList)
+					HandleAssemblyUnloadEvents (asm);
 			}
 		}
 
 		void HandleAssemblyUnloadEvents (AssemblyMirror asm)
 		{
 			assemblyFilters?.Remove (asm);
+			legacySymbols.Remove (asm);
 
 			// Mark affected breakpoints as pending again
-			var affectedBreakpoints = new List<KeyValuePair<EventRequest, BreakInfo>> (breakpoints.Where (x => x.Value.Requests.TryGetValue (x.Key, out var a) && a == asm));
+			var affectedBreakpoints = breakpoints.Values.Distinct ().Where (bi => bi.Requests.ContainsValue (asm)).ToArray ();
 			foreach (var breakpoint in affectedBreakpoints) {
-				var affectedRequests = breakpoint.Value.Requests.Where (r => r.Value == asm).ToArray ();
-				foreach (var item in affectedRequests) {
-					breakpoint.Value.Requests.Remove (item.Key);
-					breakpoints.Remove (breakpoint.Key);
+				var affectedRequests = breakpoint.Requests.Where (r => r.Value == asm).Select (r => r.Key).ToArray ();
+				foreach (var request in affectedRequests) {
+					breakpoint.Requests.Remove (request);
+					breakpoints.TryRemove (request, out _);
 				}
-				if (!breakpoint.Value.Requests.Any ()) {
-					string file = breakpoint.Value.Location.SourceFile;
-					int line = breakpoint.Value.Location.LineNumber;
-					OnDebuggerOutput (false, string.Format ("Re-pending breakpoint at {0}:{1}\n", file, line));
-					breakpoint.Value.SetStatus (BreakEventStatus.NotBound, "Assembly unloaded");
+				if (breakpoint.Location?.Method.DeclaringType.Assembly == asm)
+					breakpoint.Location = null;
+				if (breakpoint.Requests.Count == 0) {
+					if (!pending_bes.Contains (breakpoint))
+						pending_bes.Add (breakpoint);
+					OnDebuggerOutput (false, string.Format ("Re-pending breakpoint for {0}\n", breakpoint.FileName ?? breakpoint.TypeName));
+					breakpoint.SetStatus (BreakEventStatus.NotBound, "Assembly unloaded");
 				}
 			}
 
@@ -2382,6 +2595,8 @@ namespace Mono.Debugging.Soft
 			}
 
 			lock (source_to_type) {
+				foreach (var tm in affectedTypes)
+					type_to_source.Remove (tm);
 				foreach (var pair in source_to_type)
 					pair.Value.RemoveAll (m => m.Assembly == asm);
 			}
@@ -2409,22 +2624,63 @@ namespace Mono.Debugging.Soft
 			if (events.Length > 1)
 				throw new InvalidOperationException ("Simultaneous VMStartEvents");
 
+			vmStartWasNotSuspended = legacySymbolLookup && !vm.IsSuspended (thread);
+
+			if (legacySymbolLookup) {
+				var seenDomains = new HashSet<AppDomainMirror> ();
+				Action<AppDomainMirror> registerDomain = d => {
+					if (d == null || !seenDomains.Add (d))
+						return;
+					try {
+						var asms = d.GetAssemblies ();
+						if (DiagnosticsEnabled)
+							DiagLog ($"[DIAG] LegacySymbolLookup: domain='{d.FriendlyName}', assemblies={asms.Length}");
+						foreach (var asm in asms)
+							RegisterAssembly (asm, d);
+					} catch (Exception ex) {
+						if (DiagnosticsEnabled)
+							DiagLog ($"[DIAG] LegacySymbolLookup: domain scan failed: {ex.GetType().Name}: {ex.Message}");
+					}
+				};
+				registerDomain (vm.RootDomain);
+				try {
+					registerDomain (thread.Domain);
+				} catch { }
+				try {
+					foreach (var th in vm.GetThreads ()) {
+						try {
+							registerDomain (th.Domain);
+						} catch { }
+					}
+				} catch (Exception ex) {
+					if (DiagnosticsEnabled)
+						DiagLog ($"[DIAG] LegacySymbolLookup: GetThreads failed: {ex.GetType().Name}: {ex.Message}");
+				}
+			}
+
 			OnStarted (new ThreadInfo (0, GetId (thread), GetThreadName (thread), null));
 			//HACK: 2.6.1 VM doesn't emit type load event, so work around it
 			var t = vm.RootDomain.Corlib.GetType ("System.Exception", false, false);
-			if (t != null) {
-				ResolveBreakpoints (t);
-			}
+			if (t != null)
+				lock (SessionLock)
+					ResolveNewTypeBreakpoints (t);
 		}
 
-		void HandleTypeLoadEvents (TypeLoadEvent[] events)
+		void HandleTypeLoadEvents (Event[] events)
 		{
-			var type = events [0].Type;
-			if (events.Length > 1 && events.Any (a => a.Type != type))
-				throw new InvalidOperationException ("Simultaneous TypeLoadEvents for multiple types");
+			var type = ((TypeLoadEvent)events [0]).Type;
+			for (int i = 1; i < events.Length; i++) {
+				if (((TypeLoadEvent)events [i]).Type != type)
+					throw new InvalidOperationException ("Simultaneous TypeLoadEvents for multiple types");
+			}
 
-			List<TypeMirror> typesList;
-			if (!(types.TryGetValue (type.FullName, out typesList) && typesList.Contains (type)))
+			lock (SessionLock)
+				ResolveNewTypeBreakpoints (type);
+		}
+
+		void ResolveNewTypeBreakpoints (TypeMirror type)
+		{
+			if (!types.TryGetValue (type.FullName, out var mirrors) || !mirrors.Contains (type))
 				ResolveBreakpoints (type);
 		}
 
@@ -2564,7 +2820,7 @@ namespace Mono.Debugging.Soft
 						try {
 							 HandleBreakEventSet (es.ToArray (), true);
 						} catch (Exception ex) {
-							DiagLog($"[DIAG] DequeueEvents: HandleBreakEventSet FAILED: {ex.GetType().Name}: {ex.Message}");
+							LogDebuggerMessage($"DequeueEvents: HandleBreakEventSet FAILED: {ex.GetType().Name}: {ex.Message}");
 							// Break event handler crashed — safety resume to prevent Unity freeze
 							try {
 								DiagLog("[DIAG] DequeueEvents: safety vm.Resume() after exception");
@@ -2574,7 +2830,7 @@ namespace Mono.Debugging.Soft
 							} catch (VMNotSuspendedException) {
 								DiagLog("[DIAG] DequeueEvents: safety vm.Resume() — already resumed");
 							} catch (Exception resumeEx) {
-								DiagLog($"[DIAG] DequeueEvents: safety vm.Resume() FAILED: {resumeEx.GetType().Name}: {resumeEx.Message}");
+								LogDebuggerMessage($"DequeueEvents: safety vm.Resume() FAILED: {resumeEx.GetType().Name}: {resumeEx.Message}");
 							}
 
 							if (!HandleException (ex) && outputOptions.ExceptionMessage)
@@ -2815,8 +3071,8 @@ namespace Mono.Debugging.Soft
 			for (int n = 0; n < sourceFiles.Length; n++)
 				sourceFiles[n] = NormalizePath (sourceFiles[n]);
 
-			foreach (string s in sourceFiles) {
-				lock (source_to_type) {
+			lock (source_to_type) {
+				foreach (string s in sourceFiles) {
 					if (source_to_type.TryGetValue (s, out typesList)) {
 						typesList.Add (t);
 					} else {
@@ -2825,9 +3081,8 @@ namespace Mono.Debugging.Soft
 						source_to_type[s] = typesList;
 					}
 				}
+				type_to_source [t] = sourceFiles;
 			}
-
-			type_to_source [t] = sourceFiles;
 		}
 		
 		static string[] GetParamTypes (MethodMirror method)
@@ -2891,28 +3146,35 @@ namespace Mono.Debugging.Soft
 			
 			ProcessType (type);
 
-			// First, resolve FunctionBreakpoints
+			// Even without breakpoints the type and its source files must remain indexed.
 			BreakInfo [] tempPendingBes;
 			lock (pending_bes) {
-				tempPendingBes = pending_bes.Where (b => b.BreakEvent is FunctionBreakpoint).ToArray ();
+				if (pending_bes.Count == 0)
+					return;
+				tempPendingBes = pending_bes.ToArray ();
 			}
+			string[] sourceFiles;
+			lock (source_to_type) {
+				if (!type_to_source.TryGetValue (type, out sourceFiles) || sourceFiles == null)
+					sourceFiles = new string[0];
+			}
+
+			// First, resolve FunctionBreakpoints
 			foreach (var bi in tempPendingBes) {
-				if (CheckTypeName (type, bi.TypeName)) {
-					var bp = (FunctionBreakpoint)bi.BreakEvent;
-					foreach (var method in FindMethodsByName (bp.FunctionName, bp.ParamTypes)) {
+				if (bi.BreakEvent is FunctionBreakpoint bp && bi.TypeName != null &&
+					(bi.TypeName == type.FullName || (vm.Version.AtLeast (2, 9) && CheckTypeName (type, bi.TypeName)))) {
+					GetFunctionNames (bp.FunctionName, out _, out var methodName);
+					foreach (var method in FindMethodsByName (type, methodName, bp.ParamTypes)) {
 						ResolveFunctionBreakpoint (bi, bp, method);
 					}
 				}
 			}
 
 			// Now resolve normal Breakpoints
-			foreach (string s in type_to_source [type]) {
-				lock (pending_bes) {
-					tempPendingBes = pending_bes.Where (b => (b.BreakEvent is Breakpoint) && !(b.BreakEvent is FunctionBreakpoint)).ToArray ();
-				}
+			foreach (string s in sourceFiles) {
 				foreach (var bi in tempPendingBes) {
-					var bp = (Breakpoint) bi.BreakEvent;
-					if (PathComparer.Compare (Path.GetFileName (bp.FileName), s) == 0) {
+					if (bi.BreakEvent is Breakpoint bp && !(bp is FunctionBreakpoint) &&
+						PathComparer.Compare (Path.GetFileName (bp.FileName), s) == 0) {
 						bool insideLoadedRange;
 						bool genericMethod;
 
@@ -2935,34 +3197,28 @@ namespace Mono.Debugging.Soft
 			}
 
 			// Thirdly, resolve pending catchpoints
-			lock (pending_bes) {
-				tempPendingBes = pending_bes.Where (b => b.BreakEvent is Catchpoint).ToArray ();
-			}
 			foreach (var bi in tempPendingBes) {
-				var cp = (Catchpoint) bi.BreakEvent;
-				if (cp.ExceptionName == type.FullName) {
+				if (bi.BreakEvent is Catchpoint cp && cp.ExceptionName == type.FullName) {
 					ResolvePendingCatchpoint (bi, type);
 				}
 			}
 		}
 
-		bool ResolveFunctionBreakpoint (BreakInfo bi, FunctionBreakpoint bp, MethodMirror method)
+		void ResolveFunctionBreakpoint (BreakInfo bi, FunctionBreakpoint bp, MethodMirror method)
 		{
 			var loc = method.Locations.FirstOrDefault ();
-			string paramList = "(" + string.Join (", ", bp.ParamTypes ?? GetParamTypes (method)) + ")";
+			string signature = bp.FunctionName.IndexOf ('(') >= 0 ? bp.FunctionName :
+				bp.FunctionName + "(" + string.Join (", ", bp.ParamTypes ?? GetParamTypes (method)) + ")";
 			if (loc != null) {
 				bi.Location = loc;
 				InsertBreakpoint (bp, bi);
-				OnDebuggerOutput (false, string.Format ("Resolved pending breakpoint for '{0}{1}' to {2}:{3} [0x{4:x5}].\n",
-														bp.FunctionName, paramList, loc.SourceFile, loc.LineNumber, loc.ILOffset));
+				OnDebuggerOutput (false, string.Format ("Resolved pending breakpoint for '{0}' to {1}:{2} [0x{3:x5}].\n",
+														signature, loc.SourceFile, loc.LineNumber, loc.ILOffset));
 			} else {
 				InsertBreakpoint (bp, bi, method, 0);
-				OnDebuggerOutput (false, string.Format ("Resolved pending breakpoint for '{0}{1}' to [0x0](no debug symbols).\n",
-														bp.FunctionName, paramList));
+				OnDebuggerOutput (false, string.Format ("Resolved pending breakpoint for '{0}' to [0x0](no debug symbols).\n", signature));
 			}
 			bi.SetStatus (BreakEventStatus.Bound, null);
-			// Note: if the type or method is generic, there may be more instances so don't assume we are done resolving the breakpoint
-			return bp.ParamTypes != null && !method.DeclaringType.IsGenericType && !IsGenericMethod (method);
 		}
 
 		internal static string NormalizePath (string path)
@@ -3210,7 +3466,8 @@ namespace Mono.Debugging.Soft
 			//using private Mono.Debugging API, so our thread/backtrace calls will cache stuff that will get used later
 			var process = GetProcesses () [0];				
 			EnsureRecentThreadIsValid (process);
-			current_thread = recent_thread;
+			lock (eventResumeLock)
+				current_thread = recent_thread;
 			OnTargetEvent (new TargetEventArgs (TargetEventType.TargetStopped) {
 				Process = process,
 				Thread = GetThread (process, recent_thread),
@@ -3471,8 +3728,6 @@ namespace Mono.Debugging.Soft
 			IsMac = !IsWindows && IsRunningOnMac ();
 			PathComparer = IgnoreFilenameCase ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 			ThreadMirror.NativeTransitions = true;
-			try { System.IO.File.WriteAllText(DiagLogPath, $"{DateTime.Now:HH:mm:ss.fff}: SoftDebugger diag log started\n"); }
-			catch { }
 		}
 		
 		//From Managed.Windows.Forms/XplatUI

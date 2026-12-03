@@ -21,7 +21,7 @@ namespace Mono.Debugger.Soft
 		ModuleMirror module;
 		FieldInfoMirror[] fields;
 		PropertyInfoMirror[] properties;
-		TypeInfo info;
+		volatile TypeInfo info;
 		TypeMirror base_type, element_type, gtd;
 		TypeMirror[] nested;
 		CustomAttributeDataMirror[] cattrs;
@@ -40,6 +40,13 @@ namespace Mono.Debugger.Soft
 
 		internal TypeMirror (VirtualMachine vm, long id) : base (vm, id) {
 		}
+
+		internal void QueueTypeInfo (Connection.RequestBatch batch) {
+			if (info == null)
+				vm.conn.Type_GetInfo (batch, id, value => info = value);
+		}
+
+		internal ModuleMirror CachedModule => vm.GetModule (info?.module ?? 0);
 
 		public string Name {
 			get {

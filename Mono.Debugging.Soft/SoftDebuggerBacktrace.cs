@@ -80,6 +80,10 @@ namespace Mono.Debugging.Soft
 			if (lastIndex < 0)
 				lastIndex = frames.Length - 1;
 
+			int count = Math.Min (lastIndex, frames.Length - 1) - firstIndex + 1;
+			if (count > 1)
+				session.VirtualMachine.PrefetchStackFrames (frames.Skip (firstIndex).Take (count));
+
 			List<DC.StackFrame> list = new List<DC.StackFrame> ();
 			for (int n = firstIndex; n <= lastIndex && n < frames.Length; n++)
 				list.Add (CreateStackFrame (frames[n], n));

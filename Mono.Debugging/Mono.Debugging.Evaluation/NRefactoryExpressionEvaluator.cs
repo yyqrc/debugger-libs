@@ -39,6 +39,11 @@ namespace Mono.Debugging.Evaluation
 	{
 		readonly Dictionary<string, ValueReference> userVariables = new Dictionary<string, ValueReference> ();
 
+		internal bool HasUserVariable (string name)
+		{
+			return name != null && userVariables.ContainsKey (name);
+		}
+
 		public override ValueReference Evaluate (EvaluationContext ctx, string expression, object expectedType)
 		{
 			expression = expression.Trim ();

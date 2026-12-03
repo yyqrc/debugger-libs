@@ -229,6 +229,49 @@ namespace Mono.Debugging.Evaluation
 
 			return ctx.Adapter.GetExpressionValuesAsync (ctx, expressions);
 		}
+
+		internal ObjectValue GetValueByPath (int frameIndex, string root, IReadOnlyList<(string Member, int Index)> path, EvaluationOptions options)
+		{
+			if (Adaptor.IsEvaluating)
+				return null;
+
+			var ctx = GetEvaluationContext (frameIndex, options);
+			var adapter = ctx.Adapter;
+			if (!(ctx.Evaluator is NRefactoryExpressionEvaluator evaluator) || evaluator.HasUserVariable (root))
+				return null;
+
+			var current = root == null ? adapter.GetThisReference (ctx) :
+				adapter.GetLocalVariable (ctx, root) ?? adapter.GetParameter (ctx, root);
+			if (root != null && current == null) {
+				var self = adapter.GetThisReference (ctx);
+				if (self == null)
+					return null;
+				var instance = self.Value;
+				current = adapter.GetMember (ctx, self, adapter.GetEnclosingType (ctx), instance, root) ??
+					adapter.GetMember (ctx, self, self.Type, instance, root);
+			}
+
+			foreach (var step in path) {
+				// A getter can have side effects. Leave it to the normal evaluator
+				// so a later failure does not execute it a second time on fallback.
+				if (current == null || current.RequiresGetterInvocation)
+					return null;
+				if (step.Member != null) {
+					current = current.GetChild (step.Member, options.Clone ());
+				} else {
+					var target = current.Value;
+					if (adapter.IsNull (ctx, target) || !adapter.IsArray (ctx, target))
+						return null;
+					var array = adapter.CreateArrayAdaptor (ctx, target);
+					var lengths = array.GetDimensions ();
+					var lowerBounds = array.GetLowerBounds ();
+					if (lengths.Length != 1 || step.Index < lowerBounds [0] || (long) step.Index - lowerBounds [0] >= lengths [0])
+						return null;
+					current = new ArrayValueReference (ctx, target, new [] { step.Index });
+				}
+			}
+			return current == null || current.RequiresGetterInvocation ? null : current.CreateObjectValue (true, options);
+		}
 		
 		public virtual CompletionData GetExpressionCompletionData (int frameIndex, string exp)
 		{

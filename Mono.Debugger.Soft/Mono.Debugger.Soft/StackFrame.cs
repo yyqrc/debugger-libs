@@ -7,7 +7,7 @@ namespace Mono.Debugger.Soft
 	public class StackFrame : Mirror
 	{
 		ThreadMirror thread;
-		AppDomainMirror domain;
+		volatile AppDomainMirror domain;
 		MethodMirror method;
 		int il_offset;
 		Location location;
@@ -31,6 +31,11 @@ namespace Mono.Debugger.Soft
 			get {
 				return thread;
 			}
+		}
+
+		internal void QueueDomain (Connection.RequestBatch batch) {
+			if (domain == null && vm.Version.AtLeast (2, 38))
+				vm.conn.StackFrame_GetDomain (batch, thread.Id, Id, value => domain = vm.GetDomain (value));
 		}
 
 		public AppDomainMirror Domain {

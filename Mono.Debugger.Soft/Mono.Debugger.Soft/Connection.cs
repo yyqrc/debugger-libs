@@ -447,7 +447,7 @@ namespace Mono.Debugger.Soft
 			ALL = 2
 		}
 
-		enum CommandSet {
+		internal enum CommandSet {
 			VM = 1,
 			OBJECT_REF = 9,
 			STRING_REF = 10,
@@ -779,7 +779,7 @@ namespace Mono.Debugger.Soft
 			return buf;
 		}
 
-		class PacketReader {
+		internal class PacketReader {
 			Connection connection;
 			byte[] packet;
 			int offset;
@@ -1039,7 +1039,7 @@ namespace Mono.Debugger.Soft
 			}
 		}
 
-		class PacketWriter {
+		internal class PacketWriter {
 
 			byte[] data;
 			int offset;
@@ -1300,6 +1300,8 @@ namespace Mono.Debugger.Soft
 		Dictionary<int, ReplyCallback> reply_cbs;
 		Dictionary<int, int> reply_cb_counts;
 		object reply_packets_monitor;
+		readonly HashSet<int> pending_sync_replies = new HashSet<int> ();
+		readonly object transportWriteLock = new object ();
 
 		internal event EventHandler<ErrorHandlerEventArgs> ErrorHandler;
 
@@ -1422,10 +1424,15 @@ namespace Mono.Debugger.Soft
 		}
 
 		internal void WritePacket (byte[] packet) {
-			// FIXME: Throw ClosedConnectionException () if the connection is closed
-			// FIXME: Throw ClosedConnectionException () if another thread closes the connection
-			// FIXME: Locking
-			TransportSend (packet, 0, packet.Length);
+			lock (transportWriteLock) {
+				int offset = 0;
+				while (offset < packet.Length) {
+					int sent = TransportSend (packet, offset, packet.Length - offset);
+					if (sent <= 0)
+						throw new IOException ("The debugger transport stopped sending.");
+					offset += sent;
+				}
+			}
 		}
 
 		internal void WritePackets (List<byte[]> packets) {
@@ -1441,7 +1448,7 @@ namespace Mono.Debugger.Soft
 				Buffer.BlockCopy (packets [i], 0, data, pos, packets [i].Length);
 				pos += packets [i].Length;
 			}
-			TransportSend (data, 0, data.Length);
+			WritePacket (data);
 		}
 
 		internal void Close () {
@@ -1482,6 +1489,8 @@ namespace Mono.Debugger.Soft
 
 			lock (reply_packets_monitor) {
 				disconnected = true;
+				reply_cbs.Clear ();
+				reply_cb_counts.Clear ();
 				DisconnectedEvent.Set ();
 				Monitor.PulseAll (reply_packets_monitor);
 				TransportClose ();
@@ -1510,16 +1519,17 @@ namespace Mono.Debugger.Soft
 					ReplyCallback cb = null;
 					lock (reply_packets_monitor) {
 						reply_cbs.TryGetValue (id, out cb);
-						if (cb == null) {
+						if (cb == null && pending_sync_replies.Contains (id)) {
 							reply_packets [id] = packet;
 							Monitor.PulseAll (reply_packets_monitor);
-						} else {
+						} else if (cb != null) {
 							int c = reply_cb_counts [id];
 							c --;
 							if (c == 0) {
 								reply_cbs.Remove (id);
 								reply_cb_counts.Remove (id);
-							}
+							} else
+								reply_cb_counts [id] = c;
 						}
 					}
 
@@ -1691,16 +1701,18 @@ namespace Mono.Debugger.Soft
 		long total_protocol_ticks;
 
 		void LogPacket (int packet_id, byte[] encoded_packet, byte[] reply_packet, CommandSet command_set, int command, Stopwatch watch) {
-			watch.Stop ();
-			total_protocol_ticks += watch.ElapsedTicks;
-			var ts = TimeSpan.FromTicks (total_protocol_ticks);
-			string msg = string.Format ("Packet: {0} sent: {1} received: {2} ms: {3} total ms: {4} {5}",
-			   packet_id, encoded_packet.Length, reply_packet.Length, watch.ElapsedMilliseconds,
-			   (ts.Seconds * 1000) + ts.Milliseconds,
-			   CommandString (command_set, command));
+			lock (LoggingStream) {
+				watch.Stop ();
+				total_protocol_ticks += watch.ElapsedTicks;
+				var ts = TimeSpan.FromTicks (total_protocol_ticks);
+				string msg = string.Format ("Packet: {0} sent: {1} received: {2} ms: {3} total ms: {4} {5}",
+					packet_id, encoded_packet.Length, reply_packet.Length, watch.ElapsedMilliseconds,
+					(ts.Seconds * 1000) + ts.Milliseconds,
+					CommandString (command_set, command));
 
-			LoggingStream.WriteLine (msg);
-			LoggingStream.Flush ();
+				LoggingStream.WriteLine (msg);
+				LoggingStream.Flush ();
+			}
 		}
 
 		bool buffer_packets;
@@ -1724,14 +1736,16 @@ namespace Mono.Debugger.Soft
 
 			WritePackets (buffered_packets);
 			if (EnableConnectionLogging) {
-				LoggingStream.WriteLine (String.Format ("Sent {0} packets.", buffered_packets.Count));
-				LoggingStream.Flush ();
+				lock (LoggingStream) {
+					LoggingStream.WriteLine (String.Format ("Sent {0} packets.", buffered_packets.Count));
+					LoggingStream.Flush ();
+				}
 			}
 			buffered_packets.Clear ();
 		}
 
 		/* Send a request and call cb when a result is received */
-		int Send (CommandSet command_set, int command, PacketWriter packet, Action<PacketReader> cb, int count) {
+		int Send (CommandSet command_set, int command, PacketWriter packet, Action<PacketReader> cb, int count, List<byte[]> batchPackets = null) {
 			int id = IdGenerator;
 
 			Stopwatch watch = null;
@@ -1746,18 +1760,23 @@ namespace Mono.Debugger.Soft
 
 			if (cb != null) {
 				lock (reply_packets_monitor) {
+					disconnected_check ();
 					reply_cbs [id] = delegate (int packet_id, byte[] p) {
 						if (EnableConnectionLogging)
 							LogPacket (packet_id, encoded_packet, p, command_set, command, watch);
-						/* Run the callback on a tp thread to avoid blocking the receive thread */
 						PacketReader r = new PacketReader (this, p);
-						cb.BeginInvoke (r, null, null);
+						if (batchPackets != null)
+							cb (r); // Batch callbacks only store the reply and signal completion.
+						else
+							cb.BeginInvoke (r, null, null);
 					};
 					reply_cb_counts [id] = count;
 				}
 			}
 
-			if (buffer_packets)
+			if (batchPackets != null)
+				batchPackets.Add (encoded_packet);
+			else if (buffer_packets)
 				buffered_packets.Add (encoded_packet);
 			else
 				WritePacket (encoded_packet);
@@ -1786,30 +1805,123 @@ namespace Mono.Debugger.Soft
 			else
 				encoded_packet = EncodePacket (id, (int)command_set, command, packet.Data, packet.Offset);
 
-			WritePacket (encoded_packet);
+			lock (reply_packets_monitor) {
+				disconnected_check ();
+				pending_sync_replies.Add (id);
+			}
 
-			int packetId = id;
+			try {
+				WritePacket (encoded_packet);
 
-			/* Wait for the reply packet */
-			while (true) {
+				byte[] reply;
 				lock (reply_packets_monitor) {
-					byte[] reply;
-					if (reply_packets.TryGetValue (packetId, out reply)) {
-						reply_packets.Remove (packetId);
-						PacketReader r = new PacketReader (this, reply);
-
-						if (EnableConnectionLogging)
-							LogPacket (packetId, encoded_packet, reply, command_set, command, watch);
-						if (r.ErrorCode != 0) {
-							if (ErrorHandler != null)
-								ErrorHandler (this, new ErrorHandlerEventArgs () { ErrorCode = (ErrorCode)r.ErrorCode, ErrorMessage = r.ErrorMsg});
-							throw new NotImplementedException ("No error handler set.");
-						} else {
-							return r;
-						}
-					} else {
+					while (!reply_packets.TryGetValue (id, out reply)) {
 						disconnected_check ();
 						Monitor.Wait (reply_packets_monitor);
+					}
+				}
+				if (EnableConnectionLogging)
+					LogPacket (id, encoded_packet, reply, command_set, command, watch);
+				var result = new PacketReader (this, reply);
+				if (result.ErrorCode != 0) {
+					if (ErrorHandler != null)
+						ErrorHandler (this, new ErrorHandlerEventArgs { ErrorCode = (ErrorCode)result.ErrorCode, ErrorMessage = result.ErrorMsg });
+					throw new NotImplementedException ("No error handler set.");
+				}
+				return result;
+			} finally {
+				lock (reply_packets_monitor) {
+					pending_sync_replies.Remove (id);
+					reply_packets.Remove (id);
+				}
+			}
+		}
+
+		internal static readonly bool PipeliningEnabled = Environment.GetEnvironmentVariable ("UNITY_DEBUG_DISABLE_PIPELINING") != "1";
+
+		internal sealed class RequestBatch {
+			// Bound the number of outstanding replies, including legacy strings
+			// whose protocol only supports fetching the full value.
+			const int MaxRequests = 128;
+			const int ReplyTimeoutMs = 10000;
+			readonly Connection connection;
+			readonly string label;
+			readonly List<Request> requests = new List<Request> ();
+
+			struct Request {
+				public CommandSet Set;
+				public int Command;
+				public PacketWriter Packet;
+				public Action<PacketReader> Read;
+			}
+
+			internal RequestBatch (Connection connection, string label) {
+				this.connection = connection;
+				this.label = label;
+			}
+
+			internal void Add (CommandSet set, int command, PacketWriter packet, Action<PacketReader> read) {
+				requests.Add (new Request { Set = set, Command = command, Packet = packet, Read = read });
+			}
+
+			internal void Flush () {
+				for (int start = 0; start < requests.Count; start += MaxRequests)
+					Flush (start, Math.Min (MaxRequests, requests.Count - start));
+				requests.Clear ();
+			}
+
+			void Flush (int start, int count) {
+				var replies = new PacketReader [count];
+				var ids = new List<int> (count);
+				var packets = new List<byte[]> (count);
+				int remaining = count;
+				bool active = true;
+				using (var completed = new ManualResetEvent (false)) {
+					try {
+						for (int i = 0; i < count; i++) {
+							var request = requests [start + i];
+							int slot = i;
+							ids.Add (connection.Send (request.Set, request.Command, request.Packet, reply => {
+								lock (replies) {
+									if (!active)
+										return;
+									replies [slot] = reply;
+									if (--remaining == 0)
+										completed.Set ();
+								}
+							}, 1, packets));
+						}
+						// Do not interleave with ThreadMirror's existing buffering scope.
+						lock (connection)
+							connection.WritePackets (packets);
+						int signaled = WaitHandle.WaitAny (new WaitHandle [] { completed, connection.DisconnectedEvent }, ReplyTimeoutMs);
+						if (signaled == WaitHandle.WaitTimeout)
+							throw new TimeoutException ("Timed out waiting for SDB " + label + " replies.");
+						connection.disconnected_check ();
+					} finally {
+						lock (replies)
+							active = false;
+						lock (connection.reply_packets_monitor) {
+							foreach (int id in ids) {
+								connection.reply_cbs.Remove (id);
+								connection.reply_cb_counts.Remove (id);
+							}
+						}
+					}
+				}
+
+				int errors = 0;
+				for (int i = 0; i < count; i++) {
+					var reply = replies [i];
+					if (reply.ErrorCode == 0)
+						requests [start + i].Read (reply);
+					else
+						errors++; // Leave this cache empty. The normal accessor handles the error if needed.
+				}
+				if (EnableConnectionLogging) {
+					lock (connection.LoggingStream) {
+						connection.LoggingStream.WriteLine ("Pipeline: {0}, requests={1}, errors={2}", label, count, errors);
+						connection.LoggingStream.Flush ();
 					}
 				}
 			}
@@ -1817,6 +1929,10 @@ namespace Mono.Debugger.Soft
 
 		PacketReader SendReceive (CommandSet command_set, int command) {
 			return SendReceive (command_set, command, null);
+		}
+
+		static void QueueRead<T> (RequestBatch batch, CommandSet set, int command, long id, Func<PacketReader,T> read, Action<T> cache) {
+			batch.Add (set, command, new PacketWriter ().WriteId (id), reply => cache (read (reply)));
 		}
 
 		int packet_id_generator;
@@ -2101,8 +2217,23 @@ namespace Mono.Debugger.Soft
 			return SendReceive (CommandSet.METHOD, (int)CmdMethod.GET_DECLARING_TYPE, new PacketWriter ().WriteId (id)).ReadId ();
 		}
 
+		internal void Method_GetName (RequestBatch batch, long id, Action<string> cache) {
+			QueueRead (batch, CommandSet.METHOD, (int)CmdMethod.GET_NAME, id, r => r.ReadString (), cache);
+		}
+
+		internal void Method_GetDeclaringType (RequestBatch batch, long id, Action<long> cache) {
+			QueueRead (batch, CommandSet.METHOD, (int)CmdMethod.GET_DECLARING_TYPE, id, r => r.ReadId (), cache);
+		}
+
 		internal DebugInfo Method_GetDebugInfo (long id) {
-			var res = SendReceive (CommandSet.METHOD, (int)CmdMethod.GET_DEBUG_INFO, new PacketWriter ().WriteId (id));
+			return ReadMethod_GetDebugInfo (SendReceive (CommandSet.METHOD, (int)CmdMethod.GET_DEBUG_INFO, new PacketWriter ().WriteId (id)));
+		}
+
+		internal void Method_GetDebugInfo (RequestBatch batch, long id, Action<DebugInfo> cache) {
+			QueueRead (batch, CommandSet.METHOD, (int)CmdMethod.GET_DEBUG_INFO, id, ReadMethod_GetDebugInfo, cache);
+		}
+
+		DebugInfo ReadMethod_GetDebugInfo (PacketReader res) {
 
 			DebugInfo info = new DebugInfo ();
 			info.max_il_offset = res.ReadInt ();
@@ -2157,7 +2288,14 @@ namespace Mono.Debugger.Soft
 		}
 
 		internal ParamInfo Method_GetParamInfo (long id) {
-			var res = SendReceive (CommandSet.METHOD, (int)CmdMethod.GET_PARAM_INFO, new PacketWriter ().WriteId (id));
+			return ReadMethod_GetParamInfo (SendReceive (CommandSet.METHOD, (int)CmdMethod.GET_PARAM_INFO, new PacketWriter ().WriteId (id)));
+		}
+
+		internal void Method_GetParamInfo (RequestBatch batch, long id, Action<ParamInfo> cache) {
+			QueueRead (batch, CommandSet.METHOD, (int)CmdMethod.GET_PARAM_INFO, id, ReadMethod_GetParamInfo, cache);
+		}
+
+		ParamInfo ReadMethod_GetParamInfo (PacketReader res) {
 
 			ParamInfo info = new ParamInfo ();
 			info.call_conv = res.ReadInt ();
@@ -2209,7 +2347,14 @@ namespace Mono.Debugger.Soft
 		}
 
 		internal MethodInfo Method_GetInfo (long id) {
-			var res = SendReceive (CommandSet.METHOD, (int)CmdMethod.GET_INFO, new PacketWriter ().WriteId (id));
+			return ReadMethod_GetInfo (SendReceive (CommandSet.METHOD, (int)CmdMethod.GET_INFO, new PacketWriter ().WriteId (id)));
+		}
+
+		internal void Method_GetInfo (RequestBatch batch, long id, Action<MethodInfo> cache) {
+			QueueRead (batch, CommandSet.METHOD, (int)CmdMethod.GET_INFO, id, ReadMethod_GetInfo, cache);
+		}
+
+		MethodInfo ReadMethod_GetInfo (PacketReader res) {
 
 			MethodInfo info = new MethodInfo ();
 			info.attributes = res.ReadInt ();
@@ -2288,6 +2433,11 @@ namespace Mono.Debugger.Soft
 			return ReadCattrs (r);
 		}
 
+		internal void Method_GetCustomAttributes (RequestBatch batch, long id, Action<CattrInfo[]> cache) {
+			batch.Add (CommandSet.METHOD, (int)CmdMethod.GET_CATTRS, new PacketWriter ().WriteId (id).WriteId (0),
+				r => cache (ReadCattrs (r)));
+		}
+
 		internal long Method_MakeGenericMethod (long id, long[] args) {
 			PacketReader r = SendReceive (CommandSet.METHOD, (int)CmdMethod.MAKE_GENERIC_METHOD, new PacketWriter ().WriteId (id).WriteInt (args.Length).WriteIds (args));
 			return r.ReadId ();
@@ -2321,6 +2471,17 @@ namespace Mono.Debugger.Soft
 			}, 1);
 		}
 
+		internal bool Thread_IsVmSuspended (long id) {
+			try {
+				SendReceive (CommandSet.THREAD, (int)CmdThread.GET_FRAME_INFO, new PacketWriter ().WriteId (id).WriteInt (0).WriteInt (-1));
+				return true;
+			} catch (VMNotSuspendedException) {
+				return false;
+			} catch (CommandException ex) {
+				return ex.ErrorCode != ErrorCode.NOT_SUSPENDED;
+			}
+		}
+
 		internal int Thread_GetState (long id) {
 			return SendReceive (CommandSet.THREAD, (int)CmdThread.GET_STATE, new PacketWriter ().WriteId (id)).ReadInt ();
 		}
@@ -2350,7 +2511,14 @@ namespace Mono.Debugger.Soft
 		 */
 
 		internal ModuleInfo Module_GetInfo (long id) {
-			PacketReader r = SendReceive (CommandSet.MODULE, (int)CmdModule.GET_INFO, new PacketWriter ().WriteId (id));
+			return ReadModule_GetInfo (SendReceive (CommandSet.MODULE, (int)CmdModule.GET_INFO, new PacketWriter ().WriteId (id)));
+		}
+
+		internal void Module_GetInfo (RequestBatch batch, long id, Action<ModuleInfo> cache) {
+			QueueRead (batch, CommandSet.MODULE, (int)CmdModule.GET_INFO, id, ReadModule_GetInfo, cache);
+		}
+
+		ModuleInfo ReadModule_GetInfo (PacketReader r) {
 			ModuleInfo info = new ModuleInfo { Name = r.ReadString (), ScopeName = r.ReadString (), FQName = r.ReadString (), Guid = r.ReadString (), Assembly = r.ReadId () };
 			if (Version.AtLeast (2, 48))
 				info.SourceLink = r.ReadString ();
@@ -2418,7 +2586,14 @@ namespace Mono.Debugger.Soft
 		 */
 
 		internal TypeInfo Type_GetInfo (long id) {
-			PacketReader r = SendReceive (CommandSet.TYPE, (int)CmdType.GET_INFO, new PacketWriter ().WriteId (id));
+			return ReadType_GetInfo (SendReceive (CommandSet.TYPE, (int)CmdType.GET_INFO, new PacketWriter ().WriteId (id)));
+		}
+
+		internal void Type_GetInfo (RequestBatch batch, long id, Action<TypeInfo> cache) {
+			QueueRead (batch, CommandSet.TYPE, (int)CmdType.GET_INFO, id, ReadType_GetInfo, cache);
+		}
+
+		TypeInfo ReadType_GetInfo (PacketReader r) {
 			TypeInfo res = new TypeInfo ();
 
 			res.ns = r.ReadString ();
@@ -2723,6 +2898,11 @@ namespace Mono.Debugger.Soft
 			return SendReceive (CommandSet.STACK_FRAME, (int)CmdStackFrame.GET_DOMAIN, new PacketWriter ().WriteId (thread_id).WriteId (id)).ReadId ();
 		}
 
+		internal void StackFrame_GetDomain (RequestBatch batch, long threadId, long id, Action<long> cache) {
+			batch.Add (CommandSet.STACK_FRAME, (int)CmdStackFrame.GET_DOMAIN, new PacketWriter ().WriteId (threadId).WriteId (id),
+				r => cache (r.ReadId ()));
+		}
+
 		internal void StackFrame_SetThis (long thread_id, long id, ValueImpl value) {
 			SendReceive (CommandSet.STACK_FRAME, (int)CmdStackFrame.SET_THIS, new PacketWriter ().WriteId (thread_id).WriteId (id).WriteValue (value));
 		}
@@ -2731,7 +2911,17 @@ namespace Mono.Debugger.Soft
 		 * ARRAYS
 		 */
 		internal int[] Array_GetLength (long id, out int rank, out int[] lower_bounds) {
-			var r = SendReceive (CommandSet.ARRAY_REF, (int)CmdArrayRef.GET_LENGTH, new PacketWriter ().WriteId (id));
+			return ReadArrayLengths (SendReceive (CommandSet.ARRAY_REF, (int)CmdArrayRef.GET_LENGTH, new PacketWriter ().WriteId (id)), out rank, out lower_bounds);
+		}
+
+		internal void Array_GetLength (RequestBatch batch, long id, Action<int[], int, int[]> cache) {
+			batch.Add (CommandSet.ARRAY_REF, (int)CmdArrayRef.GET_LENGTH, new PacketWriter ().WriteId (id), r => {
+				var lengths = ReadArrayLengths (r, out int rank, out int[] lowerBounds);
+				cache (lengths, rank, lowerBounds);
+			});
+		}
+
+		static int[] ReadArrayLengths (PacketReader r, out int rank, out int[] lower_bounds) {
 			rank = r.ReadInt ();
 			int[] res = new int [rank];
 			lower_bounds = new int [rank];
@@ -2773,7 +2963,14 @@ namespace Mono.Debugger.Soft
 		 * STRINGS
 		 */
 		internal string String_GetValue (long id) {
-			var r = SendReceive (CommandSet.STRING_REF, (int)CmdStringRef.GET_VALUE, new PacketWriter ().WriteId (id));
+			return ReadString_GetValue (SendReceive (CommandSet.STRING_REF, (int)CmdStringRef.GET_VALUE, new PacketWriter ().WriteId (id)));
+		}
+
+		internal void String_GetValue (RequestBatch batch, long id, Action<string> cache) {
+			QueueRead (batch, CommandSet.STRING_REF, (int)CmdStringRef.GET_VALUE, id, ReadString_GetValue, cache);
+		}
+
+		string ReadString_GetValue (PacketReader r) {
 
 			bool is_utf16 = false;
 			if (Version.AtLeast (2, 41))
@@ -2789,8 +2986,21 @@ namespace Mono.Debugger.Soft
 			return (int)SendReceive (CommandSet.STRING_REF, (int)CmdStringRef.GET_LENGTH, new PacketWriter ().WriteId (id)).ReadLong ();
 		}			
 
+		internal void String_GetLength (RequestBatch batch, long id, Action<int> cache) {
+			QueueRead (batch, CommandSet.STRING_REF, (int)CmdStringRef.GET_LENGTH, id, r => (int)r.ReadLong (), cache);
+		}
+
+		internal void String_GetPrefix (RequestBatch batch, long id, int length, Action<string> cache) {
+			batch.Add (CommandSet.STRING_REF, (int)CmdStringRef.GET_CHARS, new PacketWriter ().WriteId (id).WriteLong (0).WriteLong (length),
+				r => cache (new string (ReadStringChars (r, length))));
+		}
+
 		internal char[] String_GetChars (long id, int index, int length) {
 			var r = SendReceive (CommandSet.STRING_REF, (int)CmdStringRef.GET_CHARS, new PacketWriter ().WriteId (id).WriteLong (index).WriteLong (length));
+			return ReadStringChars (r, length);
+		}
+
+		static char[] ReadStringChars (PacketReader r, int length) {
 			var res = new char [length];
 			for (int i = 0; i < length; ++i)
 				res [i] = (char)r.ReadShort ();
@@ -2840,19 +3050,36 @@ namespace Mono.Debugger.Soft
 		}			
 
 		internal ObjectRefInfo Object_GetInfo (long id) {
-			ObjectRefInfo res = new ObjectRefInfo ();
-			PacketReader r = SendReceive (CommandSet.OBJECT_REF, (int)CmdObjectRef.GET_INFO, new PacketWriter ().WriteId (id));
+			return ReadObjectInfo (SendReceive (CommandSet.OBJECT_REF, (int)CmdObjectRef.GET_INFO, new PacketWriter ().WriteId (id)));
+		}
 
-			res.type_id = r.ReadId ();
-			res.domain_id = r.ReadId ();
-			return res;
+		static ObjectRefInfo ReadObjectInfo (PacketReader r) {
+			return new ObjectRefInfo { type_id = r.ReadId (), domain_id = r.ReadId () };
+		}
+
+		internal void QueueObjectInfo (RequestBatch batch, long id, Action<ObjectRefInfo> cache) {
+			if (Version.AtLeast (2, 5)) {
+				QueueRead (batch, CommandSet.OBJECT_REF, (int)CmdObjectRef.GET_INFO, id, ReadObjectInfo, cache);
+			} else {
+				var info = new ObjectRefInfo ();
+				// The batch decodes replies in request order.
+				QueueRead (batch, CommandSet.OBJECT_REF, (int)CmdObjectRef.GET_DOMAIN, id, r => r.ReadId (), domain => info.domain_id = domain);
+				QueueRead (batch, CommandSet.OBJECT_REF, (int)CmdObjectRef.GET_TYPE, id, r => r.ReadId (), type => {
+					info.type_id = type;
+					if (info.domain_id != 0)
+						cache (info);
+				});
+			}
 		}
 
 		public void ForceDisconnect ()
 		{
 			closed = true;
-			disconnected = true;
-			DisconnectedEvent.Set ();
+			lock (reply_packets_monitor) {
+				disconnected = true;
+				DisconnectedEvent.Set ();
+				Monitor.PulseAll (reply_packets_monitor);
+			}
 			TransportClose ();
 		}
 	}
@@ -2864,7 +3091,11 @@ namespace Mono.Debugger.Soft
 		internal TcpConnection (Socket socket)
 		{
 			this.socket = socket;
-			//socket.SetSocketOption (SocketOptionLevel.IP, SocketOptionName.NoDelay, 1);
+			try {
+				socket.NoDelay = true;
+			} catch (SocketException) {
+				// A socket without TCP options can still carry the debug protocol.
+			}
 		}
 		
 		internal EndPoint EndPoint {

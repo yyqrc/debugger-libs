@@ -292,6 +292,12 @@ namespace Mono.Debugger.Soft
 			return new AssemblyLoadEventRequest (this);
 		}
 
+		public bool IsSuspended (ThreadMirror thread) {
+			if (thread == null)
+				throw new ArgumentNullException ("thread");
+			return conn.Thread_IsVmSuspended (thread.Id);
+		}
+
 		public TypeLoadEventRequest CreateTypeLoadRequest () {
 			return new TypeLoadEventRequest (this);
 		}
@@ -544,6 +550,41 @@ namespace Mono.Debugger.Soft
 			return res;
 		}
 
+		public void PrefetchStackFrames (IEnumerable<StackFrame> frames) {
+			if (!Connection.PipeliningEnabled)
+				return;
+
+			var methods = new HashSet<MethodMirror> ();
+			var methodBatch = new Connection.RequestBatch (conn, "stack methods");
+			foreach (var frame in frames) {
+				if (frame.Method != null)
+					methods.Add (frame.Method);
+				frame.QueueDomain (methodBatch);
+			}
+			foreach (var method in methods)
+				method.QueueStackMetadata (methodBatch);
+			methodBatch.Flush ();
+
+			var types = new HashSet<TypeMirror> ();
+			foreach (var method in methods)
+				method.CollectStackTypes (types);
+			var typeBatch = new Connection.RequestBatch (conn, "stack types");
+			foreach (var type in types)
+				type?.QueueTypeInfo (typeBatch);
+			typeBatch.Flush ();
+
+			// Module ids are supplied by the declaring type's reply. Most
+			// stacks share a previously cached module, so this is often empty.
+			var modules = new HashSet<ModuleMirror> ();
+			var moduleBatch = new Connection.RequestBatch (conn, "stack modules");
+			foreach (var method in methods) {
+				var module = method.CachedDeclaringType?.CachedModule;
+				if (module != null && modules.Add (module))
+					module.QueueModuleInfo (moduleBatch);
+			}
+			moduleBatch.Flush ();
+		}
+
 		Dictionary <long, ObjectMirror> objects;
 		object objects_lock = new object ();
 
@@ -669,6 +710,10 @@ namespace Mono.Debugger.Soft
 		}
 
 		internal Value DecodeValue (ValueImpl v, Dictionary<int, Value> parent_vtypes) {
+			return DecodeValue (v, parent_vtypes, null);
+		}
+
+		Value DecodeValue (ValueImpl v, Dictionary<int, Value> parent_vtypes, Dictionary<long, ValueMetadata> metadata) {
 			if (v.Value != null) {
 				if (Version.AtLeast (2, 46) && v.Type == ElementType.Ptr)
 					return new PointerValue(this, GetType(v.Klass), (long)v.Value);
@@ -680,12 +725,12 @@ namespace Mono.Debugger.Soft
 				return null;
 			case ElementType.SzArray:
 			case ElementType.Array:
-				return GetObject<ArrayMirror> (v.Objid);
+				return DecodeObject<ArrayMirror> (v.Objid, metadata);
 			case ElementType.String:
-				return GetObject<StringMirror> (v.Objid);
+				return DecodeObject<StringMirror> (v.Objid, metadata);
 			case ElementType.Class:
 			case ElementType.Object:
-				return GetObject (v.Objid);
+				return DecodeObject<ObjectMirror> (v.Objid, metadata);
 			case ElementType.ValueType:
 				if (parent_vtypes == null)
 					parent_vtypes = new Dictionary<int, Value> ();
@@ -695,7 +740,7 @@ namespace Mono.Debugger.Soft
 				else
 					vtype = new StructMirror (this, GetType (v.Klass), (Value[])null);
 				parent_vtypes [parent_vtypes.Count] = vtype;
-				vtype.SetFields (DecodeValues (v.Fields, parent_vtypes));
+				vtype.SetFields (DecodeValues (v.Fields, parent_vtypes, metadata));
 				parent_vtypes.Remove (parent_vtypes.Count - 1);
 				return vtype;
 			case (ElementType)ValueTypeId.VALUE_TYPE_ID_NULL:
@@ -714,11 +759,122 @@ namespace Mono.Debugger.Soft
 			return res;
 		}
 
-		internal Value[] DecodeValues (ValueImpl[] values, Dictionary<int, Value> parent_vtypes) {
+		internal Value[] DecodeValues (ValueImpl[] values, int? stringPreviewLength) {
+			if (!Connection.PipeliningEnabled || values.Length < 2 || !stringPreviewLength.HasValue)
+				return DecodeValues (values);
+			return DecodeValues (values, null, PrefetchValueMetadata (values, stringPreviewLength.Value));
+		}
+
+		Value[] DecodeValues (ValueImpl[] values, Dictionary<int, Value> parent_vtypes, Dictionary<long, ValueMetadata> metadata) {
 			Value[] res = new Value [values.Length];
 			for (int i = 0; i < values.Length; ++i)
-				res [i] = DecodeValue (values [i], parent_vtypes);
+				res [i] = DecodeValue (values [i], parent_vtypes, metadata);
 			return res;
+		}
+
+		sealed class ValueMetadata {
+			public ObjectMirror Mirror;
+			public ObjectRefInfo Info;
+			public bool IsString, IsArray;
+			public int StringLength = -1;
+			public string StringPreview;
+			public int[] Dimensions, LowerBounds;
+			public int Rank;
+		}
+
+		Dictionary<long, ValueMetadata> PrefetchValueMetadata (ValueImpl[] values, int previewLength) {
+			var objectsById = new Dictionary<long, ValueMetadata> ();
+			var types = new HashSet<TypeMirror> ();
+			CollectValueMetadata (values, objectsById, types);
+			// Keep previews bounded even when a client requests a long display.
+			// A larger display still uses the normal accessor on a cache miss.
+			int limit = Math.Min (previewLength, 256);
+			bool hasStringSlices = Version.AtLeast (2, 10);
+			var objectBatch = new Connection.RequestBatch (conn, "value objects");
+			foreach (var pair in objectsById) {
+				var value = pair.Value;
+				value.Mirror = TryGetObject<ObjectMirror> (pair.Key);
+				var cachedType = value.Mirror?.CachedType;
+				if (cachedType == null)
+					conn.QueueObjectInfo (objectBatch, pair.Key, info => value.Info = info);
+				else
+					types.Add (cachedType);
+
+				if ((value.IsArray || value.Mirror is ArrayMirror) && (value.Mirror as ArrayMirror)?.lengths == null) {
+					conn.Array_GetLength (objectBatch, pair.Key, (lengths, rank, lowerBounds) => {
+						value.Dimensions = lengths;
+						value.Rank = rank;
+						value.LowerBounds = lowerBounds;
+					});
+				}
+				if (limit < 0 || (!value.IsString && !(value.Mirror is StringMirror)))
+					continue;
+				var cachedString = value.Mirror as StringMirror;
+				if (cachedString != null && cachedString.TryGetPreview (limit, out _, out _))
+					continue;
+				if (hasStringSlices) {
+					value.StringLength = cachedString?.CachedLength ?? -1;
+					if (value.StringLength < 0)
+						conn.String_GetLength (objectBatch, pair.Key, length => value.StringLength = length);
+				} else {
+					conn.String_GetValue (objectBatch, pair.Key, str => {
+						value.StringLength = str.Length;
+						value.StringPreview = str.Substring (0, Math.Min (limit, str.Length));
+					});
+				}
+			}
+			objectBatch.Flush ();
+
+			var typeBatch = new Connection.RequestBatch (conn, "value types and previews");
+			foreach (var pair in objectsById) {
+				var value = pair.Value;
+				if (value.Info.type_id != 0)
+					types.Add (GetType (value.Info.type_id));
+				if (!hasStringSlices || value.StringLength < 0)
+					continue;
+				if (value.StringLength <= limit)
+					conn.String_GetValue (typeBatch, pair.Key, str => value.StringPreview = str);
+				else
+					conn.String_GetPrefix (typeBatch, pair.Key, limit, str => value.StringPreview = str);
+			}
+			foreach (var type in types)
+				type?.QueueTypeInfo (typeBatch);
+			typeBatch.Flush ();
+			return objectsById;
+		}
+
+		void CollectValueMetadata (ValueImpl[] values, Dictionary<long, ValueMetadata> objectsById, HashSet<TypeMirror> types) {
+			foreach (var value in values) {
+				switch (value.Type) {
+				case ElementType.ValueType:
+					types.Add (GetType (value.Klass));
+					CollectValueMetadata (value.Fields, objectsById, types);
+					break;
+				case ElementType.SzArray:
+				case ElementType.Array:
+				case ElementType.String:
+				case ElementType.Class:
+				case ElementType.Object:
+					if (value.Objid == 0)
+						break;
+					if (!objectsById.TryGetValue (value.Objid, out var metadata))
+						objectsById.Add (value.Objid, metadata = new ValueMetadata ());
+					metadata.IsString |= value.Type == ElementType.String;
+					metadata.IsArray |= value.Type == ElementType.Array || value.Type == ElementType.SzArray;
+					break;
+				}
+			}
+		}
+
+		T DecodeObject<T> (long id, Dictionary<long, ValueMetadata> metadata) where T : ObjectMirror {
+			if (metadata == null || !metadata.TryGetValue (id, out var data))
+				return GetObject<T> (id);
+			var mirror = GetObject<T> (id, data.Info.domain_id, data.Info.type_id);
+			if (data.Dimensions != null && mirror is ArrayMirror array)
+				array.CacheDimensions (data.Dimensions, data.Rank, data.LowerBounds);
+			if (data.StringPreview != null && mirror is StringMirror str)
+				str.CachePreview (data.StringPreview, data.StringLength);
+			return mirror;
 		}
 
 		internal ValueImpl EncodeValue (Value v, List<Value> duplicates = null) {
